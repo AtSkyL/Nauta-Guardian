@@ -271,6 +271,7 @@ class NautaGuardianViewModel private constructor(
         nautaClient.querySessionStatus(
           internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
           queryEndpointOverride = current.queryEndpointInput.trim().takeIf { it.isNotEmpty() },
+          usernameForExperimentalQuery = current.usernameInput.trim().takeIf { it.isNotEmpty() },
         )
       internalState.update { it.copy(isQueryingSession = false, sessionQueryResult = result) }
     }
@@ -324,6 +325,9 @@ class NautaGuardianViewModel private constructor(
         "ATTRIBUTE_UUID observado: ${if (hasUuid) "Sí (OBSERVED_CURRENT_PORTAL)" else "No observado"}",
       )
       sb.appendLine("Redirección final post-auth: ${authOk.redirectTarget ?: "N/A"}")
+      if (authOk.postAuthHints.isNotEmpty()) {
+        sb.appendLine("Pistas post-auth: ${authOk.postAuthHints.joinToString(" | ")}")
+      }
       if (authOk.postAuthAlerts.isNotEmpty()) {
         sb.appendLine("Alertas JS post-auth: ${authOk.postAuthAlerts.joinToString(" | ")}")
       }

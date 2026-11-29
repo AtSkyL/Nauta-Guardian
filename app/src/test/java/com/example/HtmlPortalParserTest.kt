@@ -184,4 +184,35 @@ class HtmlPortalParserTest {
     assertEquals("log_real_123", parsed.observedParameters["loggerId"]?.value)
     assertTrue(parsed.looksLikeActiveSessionPage)
   }
+
+  @Test
+  fun `active online_do page containing errorop inside script handler is not flagged as query error and extracts getLeftTime keys`() {
+    val html =
+      """
+      <html><head><title>Nauta</title></head><body>
+        <h2>Usted está conectado</h2>
+        <script>
+          var uuidToken = "abcdef1234567890abcdef1234567890";
+          function updateTime() {
+            $.post("/EtecsaQueryServlet", {
+              op: "getLeftTime",
+              ATTRIBUTE_UUID: uuidToken,
+              CSRFHW: "csrf_v",
+              wlanuserip: "10.212.95.83",
+              username: "secret_user@nauta.com.cu"
+            }, function(res) {
+              if (res == "errorop") { alert("alert window error!!!"); }
+            });
+          }
+        </script>
+      </body></html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443/web/online.do")
+    assertTrue(parsed.looksLikeActiveSessionPage)
+    assertFalse(parsed.looksLikeQueryError)
+    assertEquals("abcdef1234567890abcdef1234567890", parsed.observedParameters["ATTRIBUTE_UUID"]?.value)
+    assertTrue(parsed.hints.any { it.contains("Claves JS getLeftTime:") && it.contains("username") && !it.contains("secret_user") })
+    assertTrue(parsed.hints.any { it.contains("UUID observado: len=32, hex=true") })
+  }
 }

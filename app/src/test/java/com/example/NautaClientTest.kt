@@ -729,4 +729,85 @@ class NautaClientTest {
       assertTrue(queryRes.info.sentQueryParamNames.contains("ATTRIBUTE_UUID"))
       assertFalse(queryRes.info.sentQueryParamNames.contains("firsturl"))
     }
+
+  @Test
+  fun `EtecsaQueryServlet errorop retries with transient username and without loggerId while keeping username out of DataSession and logs`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val seenParamSets = mutableListOf<Parameters>()
+
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <form action="https://secure.etecsa.net:8443//LoginServlet" method="POST">
+                      <input type="hidden" name="CSRFHW" value="csrf_tok_2" />
+                      <input type="hidden" name="wlanuserip" value="10.212.95.83" />
+                      <input type="hidden" name="loggerId" value="20261129+raw" />
+                      <input type="text" name="username" />
+                      <input type="password" name="password" />
+                    </form>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=sess_fb_1; Path=/"),
+              )
+            url.contains("//LoginServlet") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <script>
+                      var q = "/EtecsaQueryServlet";
+                      window.open("/web/online.do?ATTRIBUTE_UUID=uuid_fb_999");
+                    </script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/EtecsaQueryServlet") -> {
+              val params = (request.body as FormDataContent).formData
+              seenParamSets.add(params)
+              // Simula portal que exige username y rechaza loggerId de login
+              if (params.contains("username") && !params.contains("loggerId")) {
+                respond("02:15:30", HttpStatusCode.OK)
+              } else {
+                respond("errorop", HttpStatusCode.OK)
+              }
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      client.authenticate("privuser@nauta.com.cu", "SecretPass!", internetCheckConfig = probeConfig)
+
+      val queryRes =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        ) as SessionQueryResult.StatusEvaluated
+
+      assertEquals(3, seenParamSets.size)
+      assertFalse(seenParamSets[0].contains("username"))
+      assertTrue(seenParamSets[1].contains("username") && seenParamSets[1].contains("loggerId"))
+      assertTrue(seenParamSets[2].contains("username") && !seenParamSets[2].contains("loggerId"))
+
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, queryRes.info.state)
+      assertEquals(8130L, (queryRes.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
+      assertTrue(queryRes.info.sentQueryParamNames.contains("username"))
+      assertFalse(queryRes.info.sentQueryParamNames.contains("loggerId"))
+      assertFalse(client.currentDataSession()?.capturedFields?.containsKey("username") == true)
+
+      val allLogs = logger.entries.value.joinToString("\n") { it.message }
+      assertFalse(allLogs.contains("privuser@nauta.com.cu"))
+      assertFalse(allLogs.contains("SecretPass!"))
+    }
 }

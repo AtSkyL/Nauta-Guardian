@@ -54,6 +54,7 @@ class NautaClient(
   private var lastInspectedPlan: AuthSubmissionPlan? = null
   private var lastDataSession: DataSession? = null
   private var lastInspectedEntryUrl: String? = null
+  private var lastTransientUsername: String? = null
 
   fun currentDataSession(): DataSession? = lastDataSession
 
@@ -384,8 +385,11 @@ class NautaClient(
       return NautaAuthResult.DuplicateOrBlocked(reason)
     }
 
+    val trimmedUsername = username.trim()
     logger.registerSecret(password)
+    logger.registerSecret(trimmedUsername)
     return try {
+      lastTransientUsername = trimmedUsername
       lastAuthAttemptEpochMs = clock()
       logger.log(
         "NautaClient",
@@ -633,6 +637,7 @@ class NautaClient(
       )
     } finally {
       logger.unregisterSecret(password)
+      logger.unregisterSecret(trimmedUsername)
       authMutex.unlock()
     }
   }
@@ -640,6 +645,7 @@ class NautaClient(
   suspend fun querySessionStatus(
     internetCheckConfig: InternetCheckerConfig = InternetCheckerConfig(),
     queryEndpointOverride: String? = null,
+    usernameForExperimentalQuery: String? = null,
   ): SessionQueryResult {
     val connectivityResult = internetChecker.check(internetCheckConfig)
     val connectivity = NautaSessionStateMachine.mapConnectivityOutcome(connectivityResult)
@@ -653,6 +659,8 @@ class NautaClient(
       if (explicitOrDiscoveredEndpoint == null) lastDataSession?.portalEntryUrl else null
     val targetEndpoint = explicitOrDiscoveredEndpoint ?: portalFallbackEndpoint
     val isPortalFallback = explicitOrDiscoveredEndpoint == null && portalFallbackEndpoint != null
+    val transientUsername =
+      usernameForExperimentalQuery?.trim()?.takeIf { it.isNotEmpty() } ?: lastTransientUsername
 
     val portalProbe =
       if (targetEndpoint == null) {
@@ -668,7 +676,7 @@ class NautaClient(
         )
       } else {
         try {
-          probeQueryEndpointWithRetries(targetEndpoint, isPortalFallback)
+          probeQueryEndpointWithRetries(targetEndpoint, isPortalFallback, transientUsername)
         } catch (e: SSLException) {
           logger.log("NautaClient", LogSeverity.ERROR, "Error TLS consultando estado de sesión.")
           return SessionQueryResult.TlsError(
@@ -708,12 +716,19 @@ class NautaClient(
   private suspend fun probeQueryEndpointWithRetries(
     queryEndpoint: String,
     isPortalFallback: Boolean,
+    transientUsername: String? = null,
   ): PortalQueryProbe {
     val totalAttempts = 1 + config.maxSessionQueryRetries.coerceIn(0, 3)
     var lastProbe: PortalQueryProbe? = null
 
     for (attempt in 1..totalAttempts) {
-      val probe = executeSingleQueryAttempt(queryEndpoint, attempt, isPortalFallback)
+      val probe =
+        executeSingleQueryAttempt(
+          queryEndpoint = queryEndpoint,
+          attempt = attempt,
+          isPortalFallback = isPortalFallback,
+          transientUsername = transientUsername,
+        )
       lastProbe = probe
       if (probe.outcome != PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR) {
         return probe
@@ -736,65 +751,101 @@ class NautaClient(
     queryEndpoint: String,
     attempt: Int,
     isPortalFallback: Boolean,
+    transientUsername: String? = null,
   ): PortalQueryProbe {
     val sensitiveValues =
-      lastDataSession?.capturedFields?.values?.filter { it.isSensitive }?.map { it.value }.orEmpty()
+      (lastDataSession?.capturedFields?.values?.filter { it.isSensitive }?.map { it.value }.orEmpty() +
+        listOfNotNull(transientUsername))
+        .distinct()
     sensitiveValues.forEach { logger.registerSecret(it) }
 
     val looksLikeServlet = queryEndpoint.contains("QueryServlet", ignoreCase = true)
     val urlQueryParamNames = extractQueryParamNames(queryEndpoint)
-    val sentParamNames =
+    val primaryParams =
+      if (looksLikeServlet) buildCleanServletQueryParams(queryEndpoint) else emptyMap()
+    var sentParamNames =
       if (looksLikeServlet) {
-        val cleanParams = buildCleanServletQueryParams(queryEndpoint)
-        (urlQueryParamNames + cleanParams.keys).distinct()
+        (urlQueryParamNames + primaryParams.keys).distinct()
       } else {
         urlQueryParamNames
       }
 
     return try {
-      val (finalResponse, finalUrl, hops) =
+      val refererUrl =
+        lastDataSession?.loginActionUrl?.let(::stripQuery)
+          ?: lastDataSession?.portalEntryUrl?.let(::stripQuery)
+          ?: config.portalEntryUrl
+
+      var (finalResponse, finalUrl, hops) =
         if (looksLikeServlet) {
-          val cleanParams = buildCleanServletQueryParams(queryEndpoint)
-          val refererUrl =
-            lastDataSession?.loginActionUrl?.let(::stripQuery)
-              ?: lastDataSession?.portalEntryUrl?.let(::stripQuery)
-              ?: config.portalEntryUrl
           val hasUuid = sentParamNames.any { it.equals("ATTRIBUTE_UUID", ignoreCase = true) }
           logger.log(
             "NautaClient",
             LogSeverity.INFO,
-            "Consultando servlet (${stripQuery(queryEndpoint)}) con params=[${sentParamNames.joinToString()}] (ATTRIBUTE_UUID=${if (hasUuid) "presente" else "ausente"}).",
+            "Consultando servlet (${stripQuery(queryEndpoint)}) con params=[${sentParamNames.joinToString()}] (uuidObservado=${if (hasUuid) "sí" else "no"}).",
           )
-
-          val postParams =
-            Parameters.build {
-              cleanParams.forEach { (k, v) -> append(k, v) }
-            }
-          val postResponse =
-            httpClient.submitForm(url = queryEndpoint, formParameters = postParams) {
-              header(HttpHeaders.Referrer, refererUrl)
-            }
-          val postStatus = postResponse.status.value
-          val postBody = runCatching { postResponse.bodyAsText() }.getOrDefault("")
-          if (postStatus == 405 || postStatus == 404 || postStatus == 400 || postBody.isBlank()) {
-            val getChain =
-              followGetWithParams(
-                startUrl = queryEndpoint,
-                extraParams = cleanParams,
-                refererUrl = refererUrl,
-              )
-            Triple(getChain.finalResponse, getChain.finalUrl, getChain.hops)
-          } else {
-            Triple(postResponse, queryEndpoint, emptyList())
-          }
+          executeServletRequest(queryEndpoint, primaryParams, refererUrl)
         } else {
           val chain = followGetWithTrace(queryEndpoint, config.maxRedirectsToFollow)
           Triple(chain.finalResponse, chain.finalUrl, chain.hops)
         }
 
-      val status = finalResponse.status.value
-      val body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
-      val parsed = HtmlPortalParser.parse(body, finalUrl)
+      var status = finalResponse.status.value
+      var body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
+      var parsed = HtmlPortalParser.parse(body, finalUrl)
+
+      // Si EtecsaQueryServlet rechazó con 'errorop', probamos variantes acotadas de parámetros
+      // (p. ej. incluyendo username en memoria o quitando loggerId del login) sin guardarlo en DataSession.
+      if (looksLikeServlet && parsed.looksLikeQueryError) {
+        val fallbackParamSets = mutableListOf<Map<String, String>>()
+        if (!transientUsername.isNullOrBlank()) {
+          fallbackParamSets.add(
+            buildCleanServletQueryParams(
+              queryEndpoint = queryEndpoint,
+              includeLoggerId = true,
+              transientUsername = transientUsername,
+            ),
+          )
+          if (primaryParams.containsKey("loggerId")) {
+            fallbackParamSets.add(
+              buildCleanServletQueryParams(
+                queryEndpoint = queryEndpoint,
+                includeLoggerId = false,
+                transientUsername = transientUsername,
+              ),
+            )
+          }
+        }
+        if (primaryParams.containsKey("loggerId")) {
+          fallbackParamSets.add(
+            buildCleanServletQueryParams(
+              queryEndpoint = queryEndpoint,
+              includeLoggerId = false,
+              transientUsername = null,
+            ),
+          )
+        }
+
+        for (candidateParams in fallbackParamSets) {
+          if (candidateParams == primaryParams) continue
+          val candidateNames = (urlQueryParamNames + candidateParams.keys).distinct()
+          logger.log(
+            "NautaClient",
+            LogSeverity.INFO,
+            "Servlet devolvió 'errorop'; probando variante de parámetros [${candidateNames.joinToString()}] (sin alterar DataSession).",
+          )
+          val retryResult = executeServletRequest(queryEndpoint, candidateParams, refererUrl)
+          finalResponse = retryResult.first
+          finalUrl = retryResult.second
+          hops = retryResult.third
+          status = finalResponse.status.value
+          body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
+          parsed = HtmlPortalParser.parse(body, finalUrl)
+          sentParamNames = candidateNames
+          if (!parsed.looksLikeQueryError) break
+        }
+      }
+
       val hasLoginForm = parsed.forms.any { it.passwordFieldCandidate != null }
 
       // Actualiza DataSession en memoria si la respuesta trajo nuevos parámetros o candidato de consulta
@@ -924,7 +975,39 @@ class NautaClient(
     }
   }
 
-  private fun buildCleanServletQueryParams(queryEndpoint: String): Map<String, String> {
+  private suspend fun executeServletRequest(
+    queryEndpoint: String,
+    paramsToSend: Map<String, String>,
+    refererUrl: String,
+  ): Triple<HttpResponse, String, List<RedirectHop>> {
+    val postParams =
+      Parameters.build {
+        paramsToSend.forEach { (k, v) -> append(k, v) }
+      }
+    val postResponse =
+      httpClient.submitForm(url = queryEndpoint, formParameters = postParams) {
+        header(HttpHeaders.Referrer, refererUrl)
+      }
+    val postStatus = postResponse.status.value
+    val postBody = runCatching { postResponse.bodyAsText() }.getOrDefault("")
+    return if (postStatus == 405 || postStatus == 404 || postStatus == 400 || postBody.isBlank()) {
+      val getChain =
+        followGetWithParams(
+          startUrl = queryEndpoint,
+          extraParams = paramsToSend,
+          refererUrl = refererUrl,
+        )
+      Triple(getChain.finalResponse, getChain.finalUrl, getChain.hops)
+    } else {
+      Triple(postResponse, queryEndpoint, emptyList())
+    }
+  }
+
+  private fun buildCleanServletQueryParams(
+    queryEndpoint: String,
+    includeLoggerId: Boolean = true,
+    transientUsername: String? = null,
+  ): Map<String, String> {
     val captured = lastDataSession?.capturedFields.orEmpty()
     val existingQueryKeys = extractQueryParamNames(queryEndpoint).map { it.lowercase() }.toSet()
 
@@ -946,8 +1029,11 @@ class NautaClient(
     if ("wlanuserip" !in existingQueryKeys) {
       findCaptured("wlanuserip")?.let { params["wlanuserip"] = it }
     }
-    if ("loggerid" !in existingQueryKeys) {
+    if (includeLoggerId && "loggerid" !in existingQueryKeys) {
       findCaptured("loggerId")?.let { params["loggerId"] = it }
+    }
+    if (!transientUsername.isNullOrBlank() && "username" !in existingQueryKeys) {
+      params["username"] = transientUsername.trim()
     }
     return params
   }

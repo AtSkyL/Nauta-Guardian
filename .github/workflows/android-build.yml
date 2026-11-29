@@ -36,7 +36,7 @@ jobs:
         with:
           packages: |
             platform-tools
-            platforms;android-36
+            platforms;android-35
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v6

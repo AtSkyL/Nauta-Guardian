@@ -180,6 +180,7 @@ fun NautaGuardianApp(
                 uiState = uiState,
                 onPortalUrlChanged = viewModel::updatePortalUrl,
                 onInspectPortal = viewModel::inspectPortal,
+                onInspectViaCaptiveRedirect = viewModel::inspectPortalViaCaptiveRedirect,
                 onUsernameChanged = viewModel::updateUsername,
                 onPasswordChanged = viewModel::updatePassword,
                 onClearCredentials = viewModel::clearCredentials,

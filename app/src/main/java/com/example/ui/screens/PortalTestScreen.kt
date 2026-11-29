@@ -71,6 +71,7 @@ fun PortalTestScreen(
   onQueryEndpointChanged: (String) -> Unit,
   onQuerySession: () -> Unit,
   modifier: Modifier = Modifier,
+  onInspectViaCaptiveRedirect: () -> Unit = {},
 ) {
   val scrollState = rememberScrollState()
   var passwordVisible by rememberSaveable { mutableStateOf(false) }
@@ -133,6 +134,17 @@ fun PortalTestScreen(
         }
       }
 
+      OutlinedButton(
+        onClick = onInspectViaCaptiveRedirect,
+        enabled = !uiState.isInspectingPortal,
+        modifier =
+          Modifier.fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag("inspect_captive_redirect_button"),
+      ) {
+        Text("Descubrir vía redirección HTTP")
+      }
+
       when (val insp = uiState.portalInspectionResult) {
         null -> {
           Text(
@@ -170,6 +182,18 @@ fun PortalTestScreen(
 
           StatusPill(label = report.verificationStatus.name, tone = statusTone)
           HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+          TelemetryKeyValueRow(
+            label = "Origen descubrimiento",
+            value = report.discoveryMode.name,
+            monoValue = true,
+          )
+          report.captiveDiscoveryNote?.let { discoveryNote ->
+            Text(
+              text = discoveryNote,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
           TelemetryKeyValueRow(
             label = "HTTP final",
             value = "${report.finalHttpStatus} • ${report.finalUrlWithoutQuery}",
@@ -336,6 +360,21 @@ fun PortalTestScreen(
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurface,
         )
+        if (res is NautaAuthResult.Authenticated) {
+          val hasUuid = res.dataSession?.capturedFields?.containsKey("ATTRIBUTE_UUID") == true
+          TelemetryKeyValueRow(
+            label = "ATTRIBUTE_UUID",
+            value = if (hasUuid) "OBSERVED_CURRENT_PORTAL" else "No observado",
+            monoValue = true,
+          )
+          if (res.postAuthAlerts.isNotEmpty()) {
+            Text(
+              text = "Alertas JS: ${res.postAuthAlerts.joinToString(" | ")}",
+              style = MaterialTheme.typography.bodySmall,
+              color = NautaTheme.diagnostic.warning,
+            )
+          }
+        }
       }
     }
 
@@ -411,6 +450,15 @@ fun PortalTestScreen(
             value = info.autoReauthDecision.name,
             monoValue = true,
           )
+          if (info.sentQueryParamNames.isNotEmpty()) {
+            val hasUuid = info.sentQueryParamNames.any { it.equals("ATTRIBUTE_UUID", ignoreCase = true) }
+            TelemetryKeyValueRow(
+              label = "Parámetros consulta",
+              value =
+                "${info.sentQueryParamNames.joinToString(", ")} (UUID=${if (hasUuid) "sí" else "no"})",
+              monoValue = true,
+            )
+          }
           sessionRes.dataSessionSummary?.let { ds ->
             TelemetryKeyValueRow(
               label = "DataSession (memoria)",

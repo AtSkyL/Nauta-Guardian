@@ -145,4 +145,43 @@ class HtmlPortalParserTest {
     assertFalse(parsed.scriptAlerts.single().contains("secret_alert_1"))
     assertTrue(parsed.hints.any { it.contains("pc_index.jsp") && !it.contains("uuid_hidden_111") })
   }
+
+  @Test
+  fun `captures ATTRIBUTE_UUID from online_do even when bare EtecsaQueryServlet appears earlier in HTML`() {
+    val html =
+      """
+      <html><body>
+        <script>
+          var queryUrl = "/EtecsaQueryServlet";
+          var onlineUrl = "/web/online.do?CSRFHW=csrf_first&wlanuserip=10.212.95.83&ATTRIBUTE_UUID=uuid_second_456";
+        </script>
+      </body></html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443//LoginServlet")
+    assertEquals("uuid_second_456", parsed.observedParameters["ATTRIBUTE_UUID"]?.value)
+    assertEquals("csrf_first", parsed.observedParameters["CSRFHW"]?.value)
+    assertEquals("10.212.95.83", parsed.observedParameters["wlanuserip"]?.value)
+    assertTrue(parsed.looksLikeActiveSessionPage)
+  }
+
+  @Test
+  fun `ignores empty or null JS placeholder declarations before real ATTRIBUTE_UUID assignment`() {
+    val html =
+      """
+      <html><body>
+        <script>
+          var ATTRIBUTE_UUID = "";
+          var loggerId = null;
+          ATTRIBUTE_UUID = "real_uuid_789";
+          loggerId = "log_real_123";
+        </script>
+      </body></html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443/online.do")
+    assertEquals("real_uuid_789", parsed.observedParameters["ATTRIBUTE_UUID"]?.value)
+    assertEquals("log_real_123", parsed.observedParameters["loggerId"]?.value)
+    assertTrue(parsed.looksLikeActiveSessionPage)
+  }
 }

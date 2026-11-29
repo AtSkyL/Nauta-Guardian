@@ -220,6 +220,16 @@ class NautaGuardianViewModel private constructor(
     }
   }
 
+  fun inspectPortalViaCaptiveRedirect() {
+    if (internalState.value.isInspectingPortal) return
+    val fallbackUrl = internalState.value.portalUrlInput.trim().ifEmpty { NautaClientConfig.DEFAULT_PORTAL_URL }
+    internalState.update { it.copy(isInspectingPortal = true) }
+    viewModelScope.launch {
+      val result = nautaClient.inspectPortalWithCaptiveDiscovery(fallbackEntryUrl = fallbackUrl)
+      internalState.update { it.copy(isInspectingPortal = false, portalInspectionResult = result) }
+    }
+  }
+
   fun updateUsername(value: String) {
     internalState.update { it.copy(usernameInput = value) }
   }
@@ -287,6 +297,8 @@ class NautaGuardianViewModel private constructor(
     when (val insp = s.portalInspectionResult) {
       is PortalInspectionResult.Success -> {
         val r = insp.report
+        sb.appendLine("Origen descubrimiento: ${r.discoveryMode.name}")
+        r.captiveDiscoveryNote?.let { note -> sb.appendLine("Nota descubrimiento: $note") }
         sb.appendLine("Inspección portal: HTTP ${r.finalHttpStatus} -> ${r.finalUrlWithoutQuery}")
         sb.appendLine("Estado protocolo: ${r.verificationStatus}")
         sb.appendLine("TLS: ${r.tlsObservation.summary}")
@@ -305,12 +317,26 @@ class NautaGuardianViewModel private constructor(
       null -> sb.appendLine("Inspección portal: Pendiente")
     }
     sb.appendLine("Resultado Auth HTTP: ${s.authResult?.let { it::class.simpleName } ?: "No ejecutado"}")
+    if (s.authResult is NautaAuthResult.Authenticated) {
+      val authOk = s.authResult
+      val hasUuid = authOk.dataSession?.capturedFields?.containsKey("ATTRIBUTE_UUID") == true
+      sb.appendLine(
+        "ATTRIBUTE_UUID observado: ${if (hasUuid) "Sí (OBSERVED_CURRENT_PORTAL)" else "No observado"}",
+      )
+      sb.appendLine("Redirección final post-auth: ${authOk.redirectTarget ?: "N/A"}")
+      if (authOk.postAuthAlerts.isNotEmpty()) {
+        sb.appendLine("Alertas JS post-auth: ${authOk.postAuthAlerts.joinToString(" | ")}")
+      }
+    }
     when (val q = s.sessionQueryResult) {
       is SessionQueryResult.StatusEvaluated -> {
         val info = q.info
         sb.appendLine(
           "Consulta sesión: state=${info.state.name}, conectividad=${info.connectivityOutcome.name}, protocolo=${info.protocolVerification.name}, reauth=${info.autoReauthDecision.name}, intentos=${info.queryAttemptsMade}",
         )
+        if (info.sentQueryParamNames.isNotEmpty()) {
+          sb.appendLine("Parámetros consulta (nombres): ${info.sentQueryParamNames.joinToString(", ")}")
+        }
         val remainingSummary =
           when (val rt = info.remainingTime) {
             is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"

@@ -4,6 +4,7 @@ import com.example.core.connectivity.InternetCheckResult
 
 data class NautaClientConfig(
   val portalEntryUrl: String = DEFAULT_PORTAL_URL,
+  val captiveHttpTriggerUrl: String = DEFAULT_CAPTIVE_HTTP_TRIGGER_URL,
   val connectTimeoutMs: Long = 5_000L,
   val requestTimeoutMs: Long = 8_000L,
   val maxRedirectsToFollow: Int = 5,
@@ -14,7 +15,13 @@ data class NautaClientConfig(
 ) {
   companion object {
     const val DEFAULT_PORTAL_URL = "https://secure.etecsa.net:8443"
+    const val DEFAULT_CAPTIVE_HTTP_TRIGGER_URL = "http://connectivitycheck.gstatic.com/generate_204"
   }
+}
+
+enum class PortalDiscoveryMode {
+  DIRECT_HTTPS,
+  HTTP_CAPTIVE_REDIRECT,
 }
 
 data class RedirectHop(
@@ -67,6 +74,8 @@ data class PortalInspectionReport(
   val verificationStatus: ProtocolVerificationStatus,
   val missingEvidenceNote: String?,
   val inspectedAtEpochMs: Long,
+  val discoveryMode: PortalDiscoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+  val captiveDiscoveryNote: String? = null,
 )
 
 sealed class PortalInspectionResult {
@@ -180,6 +189,7 @@ data class PortalQueryProbe(
   val protocolVerification: ProtocolVerificationCondition,
   val detail: String,
   val attemptsMade: Int = 0,
+  val sentQueryParamNames: List<String> = emptyList(),
 )
 
 data class NautaSessionInfo(
@@ -190,6 +200,7 @@ data class NautaSessionInfo(
   val autoReauthDecision: AutoReauthDecision,
   val queryAttemptsMade: Int = 0,
   val note: String,
+  val sentQueryParamNames: List<String> = emptyList(),
 )
 
 sealed class NautaAuthResult {
@@ -199,6 +210,8 @@ sealed class NautaAuthResult {
     val sessionInfo: NautaSessionInfo?,
     val dataSession: DataSession?,
     val redirectTarget: String?,
+    val postAuthHints: List<String> = emptyList(),
+    val postAuthAlerts: List<String> = emptyList(),
   ) : NautaAuthResult()
 
   data class InvalidCredentials(val reason: String) : NautaAuthResult()

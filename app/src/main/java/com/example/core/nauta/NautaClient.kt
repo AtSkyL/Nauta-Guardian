@@ -14,6 +14,7 @@ import io.ktor.client.plugins.cookies.HttpCookies
 import io.ktor.client.plugins.cookies.cookies
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
@@ -56,8 +57,108 @@ class NautaClient(
 
   fun currentDataSession(): DataSession? = lastDataSession
 
-  suspend fun inspectPortal(entryUrl: String = config.portalEntryUrl): PortalInspectionResult {
-    logger.log("NautaClient", LogSeverity.INFO, "Iniciando inspección HTTP de portal: $entryUrl")
+  suspend fun inspectPortalWithCaptiveDiscovery(
+    fallbackEntryUrl: String = config.portalEntryUrl,
+    triggerUrl: String = config.captiveHttpTriggerUrl,
+  ): PortalInspectionResult {
+    logger.log(
+      "NautaClient",
+      LogSeverity.INFO,
+      "Iniciando descubrimiento por redirección cautiva HTTP: $triggerUrl",
+    )
+    return try {
+      val response = httpClient.get(triggerUrl)
+      val status = response.status.value
+      when {
+        status in 300..399 -> {
+          val rawLocation = response.headers[HttpHeaders.Location]?.trim()
+          val resolved = rawLocation?.let { resolveRelativeUrl(triggerUrl, it) }
+          if (!resolved.isNullOrEmpty() && resolved.startsWith("https://", ignoreCase = true)) {
+            val paramNames = extractQueryParamNames(resolved)
+            val note =
+              "Redirección HTTP $status desde $triggerUrl -> ${stripQuery(resolved)} (params=[${paramNames.joinToString()}])."
+            logger.log(
+              "NautaClient",
+              LogSeverity.INFO,
+              "Redirección cautiva HTTP ($status) capturada hacia ${stripQuery(resolved)} con params=[${paramNames.joinToString()}].",
+            )
+            inspectPortal(
+              entryUrl = resolved,
+              discoveryMode = PortalDiscoveryMode.HTTP_CAPTIVE_REDIRECT,
+              captiveDiscoveryNote = note,
+            )
+          } else {
+            val note =
+              if (resolved.isNullOrEmpty()) {
+                "Respuesta HTTP $status sin cabecera Location en $triggerUrl; se usó entrada HTTPS directa."
+              } else {
+                "Destino cautivo no-HTTPS descartado (${stripQuery(resolved)}); se usó entrada HTTPS directa."
+              }
+            logger.log("NautaClient", LogSeverity.WARNING, note)
+            inspectPortal(
+              entryUrl = fallbackEntryUrl,
+              discoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+              captiveDiscoveryNote = note,
+            )
+          }
+        }
+        status == 204 -> {
+          val note =
+            "Sonda HTTP $triggerUrl devolvió 204 (red ya abierta o sin intercepción cautiva); se usó entrada HTTPS directa."
+          logger.log("NautaClient", LogSeverity.INFO, note)
+          inspectPortal(
+            entryUrl = fallbackEntryUrl,
+            discoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+            captiveDiscoveryNote = note,
+          )
+        }
+        else -> {
+          val body = runCatching { response.bodyAsText() }.getOrDefault("")
+          val htmlTarget = HtmlPortalParser.parse(body, triggerUrl).redirectTargetCandidate
+          if (!htmlTarget.isNullOrEmpty() && htmlTarget.startsWith("https://", ignoreCase = true)) {
+            val paramNames = extractQueryParamNames(htmlTarget)
+            val note =
+              "Redirección HTML/JS desde HTTP $status en $triggerUrl -> ${stripQuery(htmlTarget)} (params=[${paramNames.joinToString()}])."
+            logger.log("NautaClient", LogSeverity.INFO, note)
+            inspectPortal(
+              entryUrl = htmlTarget,
+              discoveryMode = PortalDiscoveryMode.HTTP_CAPTIVE_REDIRECT,
+              captiveDiscoveryNote = note,
+            )
+          } else {
+            val note =
+              "Sonda HTTP $triggerUrl devolvió HTTP $status sin redirección HTTPS; se usó entrada HTTPS directa."
+            logger.log("NautaClient", LogSeverity.WARNING, note)
+            inspectPortal(
+              entryUrl = fallbackEntryUrl,
+              discoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+              captiveDiscoveryNote = note,
+            )
+          }
+        }
+      }
+    } catch (e: Exception) {
+      val note =
+        "Fallo en sonda cautiva HTTP (${e.javaClass.simpleName}); se usó entrada HTTPS directa."
+      logger.log("NautaClient", LogSeverity.WARNING, note)
+      inspectPortal(
+        entryUrl = fallbackEntryUrl,
+        discoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+        captiveDiscoveryNote = note,
+      )
+    }
+  }
+
+  suspend fun inspectPortal(
+    entryUrl: String = config.portalEntryUrl,
+    discoveryMode: PortalDiscoveryMode = PortalDiscoveryMode.DIRECT_HTTPS,
+    captiveDiscoveryNote: String? = null,
+  ): PortalInspectionResult {
+    val entryParamNames = extractQueryParamNames(entryUrl)
+    val entryLogLabel =
+      if (entryParamNames.isEmpty()) stripQuery(entryUrl)
+      else "${stripQuery(entryUrl)}?params=[${entryParamNames.joinToString()}]"
+    logger.log("NautaClient", LogSeverity.INFO, "Iniciando inspección HTTP de portal: $entryLogLabel")
     return try {
       val chainResult = followGetWithTrace(entryUrl, config.maxRedirectsToFollow)
       var finalResponse = chainResult.finalResponse
@@ -109,12 +210,13 @@ class NautaClient(
       } else {
         lastInspectedPlan = null
       }
-      lastInspectedEntryUrl = entryUrl
+      val cleanEntryUrl = stripQuery(entryUrl)
+      lastInspectedEntryUrl = cleanEntryUrl
 
       val allCookies = collectCookieNamesOnly(finalUrl, allHops)
       lastDataSession =
         DataSession(
-          portalEntryUrl = entryUrl,
+          portalEntryUrl = cleanEntryUrl,
           loginActionUrl = selectedForm?.actionUrl,
           queryEndpointCandidate = parsed.queryEndpointCandidate,
           capturedAtEpochMs = clock(),
@@ -144,7 +246,7 @@ class NautaClient(
 
       val report =
         PortalInspectionReport(
-          entryUrl = entryUrl,
+          entryUrl = cleanEntryUrl,
           finalUrlWithoutQuery = stripQuery(finalUrl),
           finalHttpStatus = finalResponse.status.value,
           redirectChain = allHops,
@@ -166,6 +268,8 @@ class NautaClient(
           verificationStatus = verificationStatus,
           missingEvidenceNote = missingEvidenceNote,
           inspectedAtEpochMs = clock(),
+          discoveryMode = discoveryMode,
+          captiveDiscoveryNote = captiveDiscoveryNote,
         )
 
       logger.log(
@@ -488,6 +592,8 @@ class NautaClient(
           sessionInfo = sessionInfo,
           dataSession = dataSession,
           redirectTarget = stripQuery(effectiveUrl),
+          postAuthHints = effectiveParsed.hints.take(6),
+          postAuthAlerts = effectiveParsed.scriptAlerts,
         )
       }
 
@@ -635,33 +741,47 @@ class NautaClient(
       lastDataSession?.capturedFields?.values?.filter { it.isSensitive }?.map { it.value }.orEmpty()
     sensitiveValues.forEach { logger.registerSecret(it) }
 
-    return try {
-      val looksLikeServlet = queryEndpoint.contains("QueryServlet", ignoreCase = true)
-      val capturedParams = lastDataSession?.capturedFields?.mapValues { it.value.value }.orEmpty()
+    val looksLikeServlet = queryEndpoint.contains("QueryServlet", ignoreCase = true)
+    val urlQueryParamNames = extractQueryParamNames(queryEndpoint)
+    val sentParamNames =
+      if (looksLikeServlet) {
+        val cleanParams = buildCleanServletQueryParams(queryEndpoint)
+        (urlQueryParamNames + cleanParams.keys).distinct()
+      } else {
+        urlQueryParamNames
+      }
 
+    return try {
       val (finalResponse, finalUrl, hops) =
         if (looksLikeServlet) {
+          val cleanParams = buildCleanServletQueryParams(queryEndpoint)
+          val refererUrl =
+            lastDataSession?.loginActionUrl?.let(::stripQuery)
+              ?: lastDataSession?.portalEntryUrl?.let(::stripQuery)
+              ?: config.portalEntryUrl
+          val hasUuid = sentParamNames.any { it.equals("ATTRIBUTE_UUID", ignoreCase = true) }
+          logger.log(
+            "NautaClient",
+            LogSeverity.INFO,
+            "Consultando servlet (${stripQuery(queryEndpoint)}) con params=[${sentParamNames.joinToString()}] (ATTRIBUTE_UUID=${if (hasUuid) "presente" else "ausente"}).",
+          )
+
           val postParams =
             Parameters.build {
-              if (!queryEndpoint.contains("op=", ignoreCase = true) && !capturedParams.containsKey("op")) {
-                append("op", "getLeftTime")
-              }
-              capturedParams.forEach { (k, v) -> append(k, v) }
+              cleanParams.forEach { (k, v) -> append(k, v) }
             }
-          val postResponse = httpClient.submitForm(url = queryEndpoint, formParameters = postParams)
+          val postResponse =
+            httpClient.submitForm(url = queryEndpoint, formParameters = postParams) {
+              header(HttpHeaders.Referrer, refererUrl)
+            }
           val postStatus = postResponse.status.value
           val postBody = runCatching { postResponse.bodyAsText() }.getOrDefault("")
           if (postStatus == 405 || postStatus == 404 || postStatus == 400 || postBody.isBlank()) {
             val getChain =
               followGetWithParams(
                 startUrl = queryEndpoint,
-                extraParams =
-                  buildMap {
-                    if (!queryEndpoint.contains("op=", ignoreCase = true) && !capturedParams.containsKey("op")) {
-                      put("op", "getLeftTime")
-                    }
-                    putAll(capturedParams)
-                  },
+                extraParams = cleanParams,
+                refererUrl = refererUrl,
               )
             Triple(getChain.finalResponse, getChain.finalUrl, getChain.hops)
           } else {
@@ -706,6 +826,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl devolvió tiempo restante",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         parsed.looksLikeActiveSessionPage ->
           PortalQueryProbe(
@@ -714,6 +835,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl confirmó sesión activa",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         parsed.looksLikeSessionExpiredPage ->
           PortalQueryProbe(
@@ -722,6 +844,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl confirmó expiración",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         !isPortalFallback && (status in 300..399 || hasLoginForm) ->
           PortalQueryProbe(
@@ -730,6 +853,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl solicitó nueva autenticación",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         isPortalFallback && hasLoginForm ->
           PortalQueryProbe(
@@ -741,6 +865,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "Fallback HTTP $status en $cleanUrl mostró formulario sin confirmar estado; configure o capture endpoint de consulta",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         parsed.looksLikeQueryError ->
           PortalQueryProbe(
@@ -752,6 +877,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl devolvió 'errorop'",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         status >= 500 || status == 404 || status == 400 ->
           PortalQueryProbe(
@@ -760,6 +886,7 @@ class NautaClient(
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
             detail = "HTTP $status en $cleanUrl",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
         else ->
           PortalQueryProbe(
@@ -769,6 +896,7 @@ class NautaClient(
             detail =
               "Respuesta ambigua HTTP $status en $cleanUrl (hints=${parsed.hints.take(2).joinToString()}, texto=${parsed.sanitizedResponseSnippet ?: "vacío"})",
             attemptsMade = attempt,
+            sentQueryParamNames = sentParamNames,
           )
       }
     } catch (e: SSLException) {
@@ -780,6 +908,7 @@ class NautaClient(
         protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
         detail = "Timeout o error de red: ${e.javaClass.simpleName}",
         attemptsMade = attempt,
+        sentQueryParamNames = sentParamNames,
       )
     } catch (e: Exception) {
       PortalQueryProbe(
@@ -788,10 +917,39 @@ class NautaClient(
         protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
         detail = e.javaClass.simpleName,
         attemptsMade = attempt,
+        sentQueryParamNames = sentParamNames,
       )
     } finally {
       sensitiveValues.forEach { logger.unregisterSecret(it) }
     }
+  }
+
+  private fun buildCleanServletQueryParams(queryEndpoint: String): Map<String, String> {
+    val captured = lastDataSession?.capturedFields.orEmpty()
+    val existingQueryKeys = extractQueryParamNames(queryEndpoint).map { it.lowercase() }.toSet()
+
+    fun findCaptured(vararg names: String): String? =
+      captured.entries.firstOrNull { entry ->
+        names.any { target -> entry.key.equals(target, ignoreCase = true) }
+      }?.value?.value?.trim()?.takeIf { it.isNotEmpty() }
+
+    val params = linkedMapOf<String, String>()
+    if ("op" !in existingQueryKeys) {
+      params["op"] = "getLeftTime"
+    }
+    if ("attribute_uuid" !in existingQueryKeys) {
+      findCaptured("ATTRIBUTE_UUID", "attributeUuid")?.let { params["ATTRIBUTE_UUID"] = it }
+    }
+    if ("csrfhw" !in existingQueryKeys) {
+      findCaptured("CSRFHW")?.let { params["CSRFHW"] = it }
+    }
+    if ("wlanuserip" !in existingQueryKeys) {
+      findCaptured("wlanuserip")?.let { params["wlanuserip"] = it }
+    }
+    if ("loggerid" !in existingQueryKeys) {
+      findCaptured("loggerId")?.let { params["loggerId"] = it }
+    }
+    return params
   }
 
   private suspend fun executeSubmission(
@@ -853,12 +1011,16 @@ class NautaClient(
   private suspend fun followGetWithParams(
     startUrl: String,
     extraParams: Map<String, String>,
+    refererUrl: String? = null,
   ): FollowChainResult {
     val hops = mutableListOf<RedirectHop>()
     var currentUrl = startUrl
     var response =
       httpClient.get(currentUrl) {
         extraParams.forEach { (k, v) -> parameter(k, v) }
+        if (!refererUrl.isNullOrBlank()) {
+          header(HttpHeaders.Referrer, refererUrl)
+        }
       }
     var step = 0
     while (response.status.value in 300..399 && step < config.maxRedirectsToFollow) {
@@ -955,6 +1117,14 @@ class NautaClient(
   }
 
   private fun stripQuery(url: String): String = url.substringBefore('?')
+
+  private fun extractQueryParamNames(url: String): List<String> {
+    val query = url.substringAfter('?', "").trim()
+    if (query.isEmpty()) return emptyList()
+    return query.split('&')
+      .mapNotNull { pair -> pair.substringBefore('=').trim().takeIf { it.isNotEmpty() } }
+      .distinct()
+  }
 
   fun close() {
     httpClient.close()

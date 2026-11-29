@@ -108,6 +108,7 @@ object NautaSessionStateMachine {
       autoReauthDecision = decision,
       queryAttemptsMade = portalProbe.attemptsMade,
       note = note,
+      sentQueryParamNames = portalProbe.sentQueryParamNames,
     )
   }
 }

@@ -168,21 +168,24 @@ object HtmlPortalParser {
       )
     }
 
-    // Extrae candidatos de endpoint de consulta/estado desde HTML/JS y sus querystrings.
-    val specificMatch =
-      specificQueryServletRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
-        ?: jsNavigationUrlRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
-    val queryEndpointCandidate =
-      specificMatch
-        ?.takeUnless { candidate ->
-          // Evita elegir el propio formulario de login como endpoint de consulta
-          candidate.contains("LoginServlet", ignoreCase = true) ||
-            candidate.contains("login.do", ignoreCase = true)
+    // Extrae TODOS los candidatos de endpoint de consulta/estado desde HTML/JS y sus querystrings.
+    val allEndpointCandidates =
+      (specificQueryServletRegex.findAll(html).mapNotNull { it.groupValues.getOrNull(1)?.trim() } +
+        jsNavigationUrlRegex.findAll(html).mapNotNull { it.groupValues.getOrNull(1)?.trim() })
+        .filter { candidate ->
+          candidate.isNotEmpty() &&
+            !candidate.contains("LoginServlet", ignoreCase = true) &&
+            !candidate.contains("login.do", ignoreCase = true)
         }
-        ?.let { resolveUrl(baseUrl, it) }
+        .mapNotNull { resolveUrl(baseUrl, it) }
+        .distinct()
+        .toList()
 
-    if (queryEndpointCandidate != null) {
-      extractQueryParams(queryEndpointCandidate).forEach { (key, value) ->
+    val redirectTargetCandidate = extractRedirectTargetCandidate(html, baseUrl)
+
+    // Extrae parámetros query de TODOS los candidatos encontrados y del redirectTargetCandidate
+    (allEndpointCandidates + listOfNotNull(redirectTargetCandidate)).forEach { candidateUrl ->
+      extractQueryParams(candidateUrl).forEach { (key, value) ->
         observedFields.putIfAbsent(
           key,
           CapturedProtocolField(
@@ -194,6 +197,14 @@ object HtmlPortalParser {
         )
       }
     }
+
+    val queryEndpointCandidate =
+      allEndpointCandidates.firstOrNull {
+        it.contains("QueryServlet", ignoreCase = true) && it.contains('?')
+      }
+        ?: allEndpointCandidates.firstOrNull { it.contains("QueryServlet", ignoreCase = true) }
+        ?: allEndpointCandidates.firstOrNull { it.contains("ATTRIBUTE_UUID", ignoreCase = true) }
+        ?: allEndpointCandidates.firstOrNull()
 
     // Extrae parámetros presentes explícitamente en bloques <script> o texto (solo si existen en la respuesta).
     extractScriptAndInlineParams(html).forEach { (key, value) ->
@@ -272,7 +283,6 @@ object HtmlPortalParser {
 
     val sanitizedSnippet = buildSanitizedSnippet(html, observedFields)
     val scriptAlerts = extractSanitizedAlerts(html, observedFields)
-    val redirectTargetCandidate = extractRedirectTargetCandidate(html, baseUrl)
     val scriptUrlHints = extractSanitizedScriptUrlHints(html)
 
     if (looksActive) {
@@ -435,10 +445,18 @@ object HtmlPortalParser {
     for (param in trackedScriptParamNames) {
       val regex =
         Regex(
-          """(?is)(?:[?&]|\bvar\s+|["']?)${Regex.escape(param)}["']?\s*(?:=|:)\s*["']?([^"'\s&;<>()]+)["']?""",
+          """(?is)(?:[?&]|\bvar\s+|\blet\s+|\bconst\s+|["']?)${Regex.escape(param)}["']?\s*(?:=|:)\s*["']?([^"'\s&;<>(),{}]+)["']?""",
         )
-      val value = regex.find(html)?.groupValues?.getOrNull(1)?.trim()
-      if (!value.isNullOrEmpty() && !value.equals("null", ignoreCase = true) && !value.equals("undefined", ignoreCase = true)) {
+      val value =
+        regex.findAll(html)
+          .mapNotNull { it.groupValues.getOrNull(1)?.trim() }
+          .firstOrNull { candidate ->
+            candidate.isNotEmpty() &&
+              candidate != "+" &&
+              !candidate.equals("null", ignoreCase = true) &&
+              !candidate.equals("undefined", ignoreCase = true)
+          }
+      if (!value.isNullOrEmpty()) {
         result[param] = value
       }
     }

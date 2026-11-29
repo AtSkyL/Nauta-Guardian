@@ -11,6 +11,7 @@ import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
 import com.example.core.nauta.NautaClientConfig
 import com.example.core.nauta.NautaSessionState
+import com.example.core.nauta.PortalDiscoveryMode
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationCondition
 import com.example.core.nauta.ProtocolVerificationStatus
@@ -18,8 +19,10 @@ import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.forms.FormDataContent
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.Parameters
 import io.ktor.http.headersOf
 import java.io.IOException
 import javax.net.ssl.SSLHandshakeException
@@ -581,5 +584,149 @@ class NautaClientTest {
       assertEquals(NautaSessionState.ACTIVE_VERIFIED, queryRes.info.state)
       assertEquals(2700L, (queryRes.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
       assertTrue(queryReceivedUuid != null)
+    }
+
+  @Test
+  fun `inspectPortalWithCaptiveDiscovery captures HTTP 302 redirect to HTTPS portal and falls back on 204`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      var captiveOpen = false
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.startsWith("http://connectivitycheck.gstatic.com/generate_204") -> {
+              if (!captiveOpen) {
+                respond(
+                  content = "",
+                  status = HttpStatusCode.Found,
+                  headers =
+                    headersOf(
+                      HttpHeaders.Location,
+                      "https://secure.etecsa.net:8443/?wlanuserip=10.212.95.83&wlanacname=NAS_TEST&firsturl=http://www.google.com",
+                    ),
+                )
+              } else {
+                respond("", HttpStatusCode.NoContent)
+              }
+            }
+            url.startsWith("https://secure.etecsa.net:8443") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <form action="/auth/submit" method="POST">
+                      <input type="hidden" name="CSRFHW" value="tok_captive_999" />
+                      <input type="hidden" name="wlanuserip" value="10.212.95.83" />
+                      <input type="text" name="username" />
+                      <input type="password" name="password" />
+                    </form>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=captive_cookie_1; Path=/"),
+              )
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+
+      val captiveInsp = client.inspectPortalWithCaptiveDiscovery()
+      assertTrue(captiveInsp is PortalInspectionResult.Success)
+      val report = (captiveInsp as PortalInspectionResult.Success).report
+      assertEquals(PortalDiscoveryMode.HTTP_CAPTIVE_REDIRECT, report.discoveryMode)
+      assertEquals("NAS_TEST", client.currentDataSession()?.capturedFields?.get("wlanacname")?.value)
+      assertEquals("10.212.95.83", client.currentDataSession()?.capturedFields?.get("wlanuserip")?.value)
+      assertEquals("http://www.google.com", client.currentDataSession()?.capturedFields?.get("firsturl")?.value)
+
+      captiveOpen = true
+      val directFallback = client.inspectPortalWithCaptiveDiscovery() as PortalInspectionResult.Success
+      assertEquals(PortalDiscoveryMode.DIRECT_HTTPS, directFallback.report.discoveryMode)
+      assertTrue(directFallback.report.captiveDiscoveryNote.orEmpty().contains("204"))
+    }
+
+  @Test
+  fun `EtecsaQueryServlet sends only clean SuitETECSA parameters and Referer, excluding login form fields and username`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val realisticFormHtml =
+        """
+        <html><head><title>Bienvenido</title></head><body>
+          <form action="https://secure.etecsa.net:8443//LoginServlet" method="POST">
+            <input type="hidden" name="CSRFHW" value="csrf_tok_real" />
+            <input type="hidden" name="wlanuserip" value="10.212.95.83" />
+            <input type="hidden" name="loggerId" value="20261129123456+user" />
+            <input type="hidden" name="firsturl" value="notFound.jsp" />
+            <input type="hidden" name="gotopage" value="/nauta_etecsa/LoginURL/pc_login.jsp" />
+            <input type="hidden" name="successpage" value="/nauta_etecsa/OnlineURL/pc_index.jsp" />
+            <input type="hidden" name="lang" value="es_ES" />
+            <input type="text" name="username" />
+            <input type="password" name="password" />
+          </form>
+        </body></html>
+        """.trimIndent()
+
+      var capturedServletParams: Parameters = Parameters.Empty
+      var capturedReferer: String? = null
+
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" ->
+              respond(
+                content = realisticFormHtml,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=sess_clean_1; Path=/"),
+              )
+            url.contains("//LoginServlet") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <script>
+                      var q = "/EtecsaQueryServlet";
+                      window.open("/web/online.do?ATTRIBUTE_UUID=uuid_clean_777");
+                    </script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/EtecsaQueryServlet") -> {
+              capturedServletParams = (request.body as FormDataContent).formData
+              capturedReferer = request.headers[HttpHeaders.Referrer]
+              respond("01:02:03", HttpStatusCode.OK)
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+
+      val queryRes =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        ) as SessionQueryResult.StatusEvaluated
+
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, queryRes.info.state)
+      assertEquals("getLeftTime", capturedServletParams["op"])
+      assertEquals("uuid_clean_777", capturedServletParams["ATTRIBUTE_UUID"])
+      assertEquals("csrf_tok_real", capturedServletParams["CSRFHW"])
+      assertEquals("10.212.95.83", capturedServletParams["wlanuserip"])
+      assertEquals("20261129123456+user", capturedServletParams["loggerId"])
+
+      assertFalse(capturedServletParams.contains("firsturl"))
+      assertFalse(capturedServletParams.contains("gotopage"))
+      assertFalse(capturedServletParams.contains("successpage"))
+      assertFalse(capturedServletParams.contains("lang"))
+      assertFalse(capturedServletParams.contains("username"))
+      assertEquals("https://secure.etecsa.net:8443//LoginServlet", capturedReferer)
+      assertTrue(queryRes.info.sentQueryParamNames.contains("ATTRIBUTE_UUID"))
+      assertFalse(queryRes.info.sentQueryParamNames.contains("firsturl"))
     }
 }

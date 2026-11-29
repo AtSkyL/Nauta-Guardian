@@ -22,11 +22,21 @@ object HtmlPortalParser {
     Regex("""(?is)([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
   private val titleRegex = Regex("""(?is)<title[^>]*>(.*?)</title>""")
   private val exactHmsRegex = Regex("""^\s*(\d{1,3}):([0-5]\d):([0-5]\d)\s*$""")
-  private val queryEndpointRegex =
-    Regex("""(?is)(https?://[^\s"'<>]+|/[A-Za-z0-9_./-]*(?:QueryServlet|getLeftTime|remaining|status)[^\s"'<>]*)""")
+
+  // Prioriza endpoints específicos de consulta/sesión antes que URLs genéricas del HTML.
+  private val specificQueryServletRegex =
+    Regex(
+      """(?is)(?:["'(=:\s]|^)((?:https?://[^\s"'<>]+)?/[A-Za-z0-9_./-]*(?:EtecsaQueryServlet|QueryServlet|online\.do|getLeftTime)[^\s"'<>]*)""",
+    )
+  private val jsNavigationUrlRegex =
+    Regex(
+      """(?is)(?:window\.open|location\.href|location\.replace|action|url)\s*(?:=|\(|:)\s*["']([^"']*(?:online|status|session|query|lefttime|logout)[^"']*)["']""",
+    )
+  private val trackedScriptParamNames =
+    listOf("ATTRIBUTE_UUID", "CSRFHW", "wlanuserip", "loggerId", "wlanacname", "wlanuserfirsturl")
 
   private val sensitiveFieldKeywords =
-    listOf("pass", "pwd", "token", "csrf", "secret", "uuid", "session", "cookie")
+    listOf("pass", "pwd", "token", "csrf", "secret", "uuid", "session", "cookie", "loggerid")
 
   fun parse(html: String, baseUrl: String): ParsedPortalDocument {
     val forms = mutableListOf<InspectedForm>()
@@ -128,6 +138,46 @@ object HtmlPortalParser {
       )
     }
 
+    // Extrae candidatos de endpoint de consulta/estado desde HTML/JS y sus querystrings.
+    val specificMatch =
+      specificQueryServletRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+        ?: jsNavigationUrlRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+    val queryEndpointCandidate =
+      specificMatch
+        ?.takeUnless { candidate ->
+          // Evita elegir el propio formulario de login como endpoint de consulta
+          candidate.contains("LoginServlet", ignoreCase = true) ||
+            candidate.contains("login.do", ignoreCase = true)
+        }
+        ?.let { resolveUrl(baseUrl, it) }
+
+    if (queryEndpointCandidate != null) {
+      extractQueryParams(queryEndpointCandidate).forEach { (key, value) ->
+        observedFields.putIfAbsent(
+          key,
+          CapturedProtocolField(
+            name = key,
+            value = value,
+            origin = FieldOrigin.OBSERVED_CURRENT_PORTAL,
+            isSensitive = isSensitiveFieldName(key, type = "query"),
+          ),
+        )
+      }
+    }
+
+    // Extrae parámetros presentes explícitamente en bloques <script> o texto (solo si existen en la respuesta).
+    extractScriptAndInlineParams(html).forEach { (key, value) ->
+      observedFields.putIfAbsent(
+        key,
+        CapturedProtocolField(
+          name = key,
+          value = value,
+          origin = FieldOrigin.OBSERVED_CURRENT_PORTAL,
+          isSensitive = isSensitiveFieldName(key, type = "script"),
+        ),
+      )
+    }
+
     val hints = mutableListOf<String>()
     val title = titleRegex.find(html)?.groupValues?.getOrNull(1)?.trim()?.take(80)
     if (!title.isNullOrBlank()) {
@@ -147,8 +197,11 @@ object HtmlPortalParser {
         lower.contains("sesión caducada") ||
         lower.contains("sesion caducada") ||
         lower.contains("no está conectado") ||
-        lower.contains("no esta conectado")
+        lower.contains("no esta conectado") ||
+        lower.contains("su sesión ha terminado") ||
+        lower.contains("su sesion ha terminado")
 
+    val hasAttributeUuidObserved = observedFields.containsKey("ATTRIBUTE_UUID")
     val looksActive =
       !looksExpired &&
         !hasLoginForm &&
@@ -158,7 +211,11 @@ object HtmlPortalParser {
           lower.contains("usuario conectado") ||
           lower.contains("logout") ||
           lower.contains("cerrar sesión") ||
-          lower.contains("cerrar sesion"))
+          lower.contains("cerrar sesion") ||
+          lower.contains("desconectar") ||
+          lower.contains("online.do") ||
+          lower.contains("tiempo disponible") ||
+          hasAttributeUuidObserved)
 
     val looksRejected =
       lower.contains("usuario o contraseña incorrect") ||
@@ -179,9 +236,6 @@ object HtmlPortalParser {
         else -> null
       }
 
-    val queryEndpointCandidate =
-      queryEndpointRegex.find(html)?.groupValues?.getOrNull(1)?.let { resolveUrl(baseUrl, it) }
-
     if (looksActive) {
       hints.add("Se detectaron indicadores explícitos de sesión activa en la respuesta.")
     }
@@ -189,7 +243,10 @@ object HtmlPortalParser {
       hints.add("Se detectaron indicadores explícitos de sesión expirada en la respuesta.")
     }
     if (queryEndpointCandidate != null) {
-      hints.add("Candidato de endpoint de consulta detectado en HTML (pendiente de verificación en vivo).")
+      hints.add("Candidato de consulta detectado: ${queryEndpointCandidate.substringBefore('?')}")
+    }
+    if (observedFields.isNotEmpty()) {
+      hints.add("Campos observados en respuesta: ${observedFields.keys.joinToString(", ")}")
     }
     if (forms.isEmpty()) {
       hints.add("No se detectaron etiquetas <form> en el documento recibido.")
@@ -199,7 +256,10 @@ object HtmlPortalParser {
 
     val verifiedRemaining =
       extractExactRemainingSeconds(html)
-        ?: extractDurationSeconds(html, listOf("tiempo restante", "remaining time", "disponible"))
+        ?: extractDurationSeconds(
+          html,
+          listOf("tiempo restante", "tiempo disponible", "remaining time", "disponible", "lefttime", "left time"),
+        )
 
     return ParsedPortalDocument(
       forms = forms,
@@ -220,6 +280,21 @@ object HtmlPortalParser {
       sensitiveFieldKeywords.any { keyword -> name.contains(keyword, ignoreCase = true) }
   }
 
+  private fun extractScriptAndInlineParams(html: String): Map<String, String> {
+    val result = linkedMapOf<String, String>()
+    for (param in trackedScriptParamNames) {
+      val regex =
+        Regex(
+          """(?is)(?:[?&]|\bvar\s+|["']?)${Regex.escape(param)}["']?\s*(?:=|:)\s*["']?([^"'\s&;<>()]+)["']?""",
+        )
+      val value = regex.find(html)?.groupValues?.getOrNull(1)?.trim()
+      if (!value.isNullOrEmpty() && !value.equals("null", ignoreCase = true) && !value.equals("undefined", ignoreCase = true)) {
+        result[param] = value
+      }
+    }
+    return result
+  }
+
   private fun extractExactRemainingSeconds(raw: String): Long? {
     val match = exactHmsRegex.matchEntire(raw) ?: return null
     val h = match.groupValues[1].toLongOrNull() ?: return null
@@ -230,7 +305,7 @@ object HtmlPortalParser {
 
   private fun extractDurationSeconds(html: String, labels: List<String>): Long? {
     for (label in labels) {
-      val regex = Regex("""(?is)${Regex.escape(label)}[^0-9]{0,24}(\d{1,3}):([0-5]\d):([0-5]\d)""")
+      val regex = Regex("""(?is)${Regex.escape(label)}[^0-9]{0,32}(\d{1,3}):([0-5]\d):([0-5]\d)""")
       val match = regex.find(html) ?: continue
       val h = match.groupValues[1].toLongOrNull() ?: continue
       val m = match.groupValues[2].toLongOrNull() ?: continue

@@ -364,4 +364,119 @@ class NautaClientTest {
     assertTrue(allowedReauth is NautaAuthResult.Authenticated)
     assertEquals(2, submitCount)
   }
+
+  @Test
+  fun `after in-app authenticate discovers online_do candidate, querySessionStatus queries it automatically with cookies`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      var queryEndpointCalled = false
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.startsWith("https://secure.etecsa.net:8443") &&
+              !url.contains("submit") &&
+              !url.contains("online.do") ->
+              respond(
+                content = sampleLoginHtml,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=live_sess_444; Path=/"),
+              )
+            url.contains("/auth/submit") ->
+              respond(
+                content =
+                  """
+                  <html xmlns="http://www.w3.org/1999/xhtml"><body>
+                    <script>
+                      window.open("/web/online.do?ATTRIBUTE_UUID=uuid_post_555");
+                    </script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/web/online.do") -> {
+              queryEndpointCalled = true
+              assertTrue(request.headers[HttpHeaders.Cookie].orEmpty().contains("JSESSIONID=live_sess_444"))
+              respond(
+                content = "<html><body>Usuario conectado. Tiempo restante: 01:05:00</body></html>",
+                status = HttpStatusCode.OK,
+              )
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      val auth = client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+      assertTrue(auth is NautaAuthResult.Authenticated)
+
+      val queryRes = client.querySessionStatus(probeConfig) as SessionQueryResult.StatusEvaluated
+      assertTrue(queryEndpointCalled)
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, queryRes.info.state)
+      assertEquals(3900L, (queryRes.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
+      assertEquals("uuid_post_555", client.currentDataSession()?.capturedFields?.get("ATTRIBUTE_UUID")?.value)
+    }
+
+  @Test
+  fun `after in-app authenticate without query candidate, probes portalEntryUrl and keeps INTERNET_AVAILABLE_SESSION_UNVERIFIED if login form returned`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      var portalFallbackHits = 0
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.startsWith("https://secure.etecsa.net:8443") && !url.contains("submit") -> {
+              portalFallbackHits++
+              respond(sampleLoginHtml, HttpStatusCode.OK)
+            }
+            url.contains("/auth/submit") ->
+              respond("<html><body>OK sin detalles</body></html>", HttpStatusCode.OK)
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+
+      val queryRes = client.querySessionStatus(probeConfig) as SessionQueryResult.StatusEvaluated
+      assertEquals(2, portalFallbackHits) // 1 en inspectPortal + 1 en fallback de querySessionStatus
+      assertEquals(1, queryRes.info.queryAttemptsMade)
+      assertEquals(NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED, queryRes.info.state)
+      assertEquals(AutoReauthDecision.BLOCKED_INTERNET_AVAILABLE_WAIT, queryRes.info.autoReauthDecision)
+    }
+
+  @Test
+  fun `EtecsaQueryServlet override sends POST with op=getLeftTime and parses plain HH_MM_SS`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      var sawPostMethod = false
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.contains("EtecsaQueryServlet") -> {
+              sawPostMethod = request.method.value == "POST"
+              respond("00:50:00", HttpStatusCode.OK)
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      val res =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        ) as SessionQueryResult.StatusEvaluated
+
+      assertTrue(sawPostMethod)
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, res.info.state)
+      assertEquals(3000L, (res.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
+    }
 }

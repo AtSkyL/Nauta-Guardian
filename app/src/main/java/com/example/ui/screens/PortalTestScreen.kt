@@ -15,8 +15,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Login
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Timer
@@ -68,6 +68,7 @@ fun PortalTestScreen(
   onPasswordChanged: (String) -> Unit,
   onClearCredentials: () -> Unit,
   onRunAuthTest: () -> Unit,
+  onQueryEndpointChanged: (String) -> Unit,
   onQuerySession: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -225,7 +226,7 @@ fun PortalTestScreen(
     TelemetrySectionCard(
       title = "2. Cliente NAUTA Experimental",
       subtitle = "Credenciales solo en memoria • Verificación real post-auth",
-      icon = Icons.Outlined.Login,
+      icon = Icons.AutoMirrored.Outlined.Login,
     ) {
       OutlinedTextField(
         value = uiState.usernameInput,
@@ -341,9 +342,18 @@ fun PortalTestScreen(
     // Section 3: Session Status & Remaining Time Investigation
     TelemetrySectionCard(
       title = "3. Consulta de Sesión y Tiempo",
-      subtitle = "Solo reporta datos verificables del portal (sin estimaciones)",
+      subtitle = "Usa endpoint detectado, URL experimental o entrada del portal con cookies activas",
       icon = Icons.Outlined.Timer,
     ) {
+      OutlinedTextField(
+        value = uiState.queryEndpointInput,
+        onValueChange = onQueryEndpointChanged,
+        label = { Text("Endpoint de consulta (vacío = auto / portal)") },
+        placeholder = { Text("https://secure.etecsa.net:8443/EtecsaQueryServlet") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().testTag("query_endpoint_input"),
+      )
+
       OutlinedButton(
         onClick = onQuerySession,
         enabled = !uiState.isQueryingSession,
@@ -405,9 +415,16 @@ fun PortalTestScreen(
             TelemetryKeyValueRow(
               label = "DataSession (memoria)",
               value =
-                "cookies=${ds.observedCookieNames.size}, campos=${ds.capturedFields.size}",
+                "cookies=${ds.observedCookieNames.joinToString().ifEmpty { "ninguna" }} • campos=${ds.capturedFields.keys.joinToString().ifEmpty { "ninguno" }}",
               monoValue = true,
             )
+            ds.queryEndpointCandidate?.let { candidate ->
+              TelemetryKeyValueRow(
+                label = "Candidato detectado",
+                value = candidate.substringBefore('?'),
+                monoValue = true,
+              )
+            }
           }
           Text(
             text = info.note,

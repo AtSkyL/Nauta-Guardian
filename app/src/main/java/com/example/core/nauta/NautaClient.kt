@@ -147,7 +147,7 @@ class NautaClient(
       logger.log(
         "NautaClient",
         LogSeverity.SUCCESS,
-        "Inspección completada: HTTP ${report.finalHttpStatus}, estado=${verificationStatus.name}, cookies=${allCookies.size}.",
+        "Inspección completada: HTTP ${report.finalHttpStatus}, estado=${verificationStatus.name}, cookies=${allCookies.size}, campos=${parsed.observedParameters.keys.joinToString()}.",
       )
       PortalInspectionResult.Success(report)
     } catch (e: SSLPeerUnverifiedException) {
@@ -192,6 +192,7 @@ class NautaClient(
     password: String,
     planOverride: AuthSubmissionPlan? = null,
     internetCheckConfig: InternetCheckerConfig = InternetCheckerConfig(),
+    queryEndpointOverride: String? = null,
   ): NautaAuthResult {
     if (authMutex.isLocked) {
       return NautaAuthResult.DuplicateOrBlocked(
@@ -207,7 +208,7 @@ class NautaClient(
       )
     }
 
-    return when (val sessionResult = querySessionStatus(internetCheckConfig)) {
+    return when (val sessionResult = querySessionStatus(internetCheckConfig, queryEndpointOverride)) {
       is SessionQueryResult.TlsError ->
         NautaAuthResult.TlsError(reason = sessionResult.reason, certificateIssue = null)
       is SessionQueryResult.StatusEvaluated -> {
@@ -287,16 +288,24 @@ class NautaClient(
           lastDataSession?.capturedFields?.let { putAll(it) }
           putAll(parsed.observedParameters)
         }
+      val resolvedQueryCandidate =
+        parsed.queryEndpointCandidate ?: lastDataSession?.queryEndpointCandidate
       val dataSession =
         DataSession(
           portalEntryUrl = lastInspectedEntryUrl ?: config.portalEntryUrl,
           loginActionUrl = plan.targetUrl,
-          queryEndpointCandidate = parsed.queryEndpointCandidate ?: lastDataSession?.queryEndpointCandidate,
+          queryEndpointCandidate = resolvedQueryCandidate,
           capturedAtEpochMs = clock(),
           observedCookieNames = updatedCookies,
           capturedFields = mergedFields,
         )
       lastDataSession = dataSession
+
+      logger.log(
+        "NautaClient",
+        LogSeverity.INFO,
+        "Post-auth HTTP $statusCode en ${stripQuery(followed.finalUrl)}: cookies=${updatedCookies.joinToString()}, campos=${mergedFields.keys.joinToString()}, candidatoConsulta=${resolvedQueryCandidate?.let(::stripQuery) ?: "ninguno"}.",
+      )
 
       val portalProbe =
         when {
@@ -407,27 +416,36 @@ class NautaClient(
 
   suspend fun querySessionStatus(
     internetCheckConfig: InternetCheckerConfig = InternetCheckerConfig(),
+    queryEndpointOverride: String? = null,
   ): SessionQueryResult {
     val connectivityResult = internetChecker.check(internetCheckConfig)
     val connectivity = NautaSessionStateMachine.mapConnectivityOutcome(connectivityResult)
-    val queryEndpoint =
-      config.experimentalQueryEndpoint ?: lastDataSession?.queryEndpointCandidate
+
+    val explicitOrDiscoveredEndpoint =
+      queryEndpointOverride?.trim()?.takeIf { it.isNotEmpty() }
+        ?: config.experimentalQueryEndpoint
+        ?: lastDataSession?.queryEndpointCandidate
+
+    val portalFallbackEndpoint =
+      if (explicitOrDiscoveredEndpoint == null) lastDataSession?.portalEntryUrl else null
+    val targetEndpoint = explicitOrDiscoveredEndpoint ?: portalFallbackEndpoint
+    val isPortalFallback = explicitOrDiscoveredEndpoint == null && portalFallbackEndpoint != null
 
     val portalProbe =
-      if (queryEndpoint == null) {
+      if (targetEndpoint == null) {
         PortalQueryProbe(
           outcome = PortalQueryOutcome.UNAVAILABLE_OR_PENDING,
           remainingTime =
             RemainingTimeResult.Unavailable(
-              "Endpoint de consulta pendiente de verificación en vivo; no se estiman valores locales.",
+              "Sin sesión inspeccionada ni endpoint de consulta configurado. Inspeccione o autentique primero.",
             ),
           protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-          detail = "Sin endpoint de consulta verificado",
+          detail = "Sin endpoint ni DataSession previa",
           attemptsMade = 0,
         )
       } else {
         try {
-          probeQueryEndpointWithRetries(queryEndpoint)
+          probeQueryEndpointWithRetries(targetEndpoint, isPortalFallback)
         } catch (e: SSLException) {
           logger.log("NautaClient", LogSeverity.ERROR, "Error TLS consultando estado de sesión.")
           return SessionQueryResult.TlsError(
@@ -455,7 +473,7 @@ class NautaClient(
         NautaSessionState.EXPIRED_VERIFIED -> LogSeverity.WARNING
         NautaSessionState.INCONCLUSIVE -> LogSeverity.WARNING
       },
-      "Evaluación sesión: state=${evaluated.state.name}, conectividad=${evaluated.connectivityOutcome.name}, protocolo=${evaluated.protocolVerification.name}, intentos=${evaluated.queryAttemptsMade}.",
+      "Evaluación sesión: state=${evaluated.state.name}, conectividad=${evaluated.connectivityOutcome.name}, protocolo=${evaluated.protocolVerification.name}, intentos=${evaluated.queryAttemptsMade}, detalle=${portalProbe.detail}.",
     )
 
     return SessionQueryResult.StatusEvaluated(
@@ -464,12 +482,15 @@ class NautaClient(
     )
   }
 
-  private suspend fun probeQueryEndpointWithRetries(queryEndpoint: String): PortalQueryProbe {
+  private suspend fun probeQueryEndpointWithRetries(
+    queryEndpoint: String,
+    isPortalFallback: Boolean,
+  ): PortalQueryProbe {
     val totalAttempts = 1 + config.maxSessionQueryRetries.coerceIn(0, 3)
     var lastProbe: PortalQueryProbe? = null
 
     for (attempt in 1..totalAttempts) {
-      val probe = executeSingleQueryAttempt(queryEndpoint, attempt)
+      val probe = executeSingleQueryAttempt(queryEndpoint, attempt, isPortalFallback)
       lastProbe = probe
       if (probe.outcome != PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR) {
         return probe
@@ -491,70 +512,133 @@ class NautaClient(
   private suspend fun executeSingleQueryAttempt(
     queryEndpoint: String,
     attempt: Int,
+    isPortalFallback: Boolean,
   ): PortalQueryProbe {
+    val sensitiveValues =
+      lastDataSession?.capturedFields?.values?.filter { it.isSensitive }?.map { it.value }.orEmpty()
+    sensitiveValues.forEach { logger.registerSecret(it) }
+
     return try {
-      val response =
-        httpClient.get(queryEndpoint) {
-          lastDataSession?.capturedFields?.forEach { (k, field) ->
-            parameter(k, field.value)
+      val looksLikeServlet = queryEndpoint.contains("QueryServlet", ignoreCase = true)
+      val capturedParams = lastDataSession?.capturedFields?.mapValues { it.value.value }.orEmpty()
+
+      val (finalResponse, finalUrl, hops) =
+        if (looksLikeServlet) {
+          val postParams =
+            Parameters.build {
+              if (!queryEndpoint.contains("op=", ignoreCase = true) && !capturedParams.containsKey("op")) {
+                append("op", "getLeftTime")
+              }
+              capturedParams.forEach { (k, v) -> append(k, v) }
+            }
+          val postResponse = httpClient.submitForm(url = queryEndpoint, formParameters = postParams)
+          val postStatus = postResponse.status.value
+          val postBody = runCatching { postResponse.bodyAsText() }.getOrDefault("")
+          if (postStatus == 405 || postStatus == 404 || postStatus == 400 || postBody.isBlank()) {
+            val getChain =
+              followGetWithParams(
+                startUrl = queryEndpoint,
+                extraParams =
+                  buildMap {
+                    if (!queryEndpoint.contains("op=", ignoreCase = true) && !capturedParams.containsKey("op")) {
+                      put("op", "getLeftTime")
+                    }
+                    putAll(capturedParams)
+                  },
+              )
+            Triple(getChain.finalResponse, getChain.finalUrl, getChain.hops)
+          } else {
+            Triple(postResponse, queryEndpoint, emptyList())
           }
+        } else {
+          val chain = followGetWithTrace(queryEndpoint, config.maxRedirectsToFollow)
+          Triple(chain.finalResponse, chain.finalUrl, chain.hops)
         }
-      val status = response.status.value
-      val body = runCatching { response.bodyAsText() }.getOrDefault("")
-      val parsed = HtmlPortalParser.parse(body, queryEndpoint)
+
+      val status = finalResponse.status.value
+      val body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
+      val parsed = HtmlPortalParser.parse(body, finalUrl)
       val hasLoginForm = parsed.forms.any { it.passwordFieldCandidate != null }
 
+      // Actualiza DataSession en memoria si la respuesta trajo nuevos parámetros o candidato de consulta
+      lastDataSession?.let { existing ->
+        val mergedFields =
+          linkedMapOf<String, CapturedProtocolField>().apply {
+            putAll(existing.capturedFields)
+            putAll(parsed.observedParameters)
+          }
+        val mergedCookies = (existing.observedCookieNames + collectCookieNamesOnly(finalUrl, hops)).distinct()
+        lastDataSession =
+          existing.copy(
+            queryEndpointCandidate = parsed.queryEndpointCandidate ?: existing.queryEndpointCandidate,
+            observedCookieNames = mergedCookies,
+            capturedFields = mergedFields,
+          )
+      }
+
+      val cleanUrl = stripQuery(finalUrl)
       when {
-        status in 300..399 ->
-          PortalQueryProbe(
-            outcome = PortalQueryOutcome.EXPIRED_CONFIRMED,
-            remainingTime = RemainingTimeResult.Unavailable("Redirección HTTP $status desde consulta de sesión."),
-            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Redirección HTTP $status al portal de acceso",
-            attemptsMade = attempt,
-          )
-        parsed.looksLikeSessionExpiredPage || hasLoginForm ->
-          PortalQueryProbe(
-            outcome = PortalQueryOutcome.EXPIRED_CONFIRMED,
-            remainingTime = RemainingTimeResult.Unavailable("El portal indicó sesión expirada o devolvió formulario de login."),
-            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Portal confirma expiración o solicita nueva autenticación",
-            attemptsMade = attempt,
-          )
         parsed.verifiedRemainingSeconds != null ->
           PortalQueryProbe(
             outcome = PortalQueryOutcome.ACTIVE_CONFIRMED,
             remainingTime =
               RemainingTimeResult.Confirmed(
                 remainingSeconds = parsed.verifiedRemainingSeconds,
-                portalSource = "Respuesta experimental de ${stripQuery(queryEndpoint)}",
+                portalSource = "Respuesta de $cleanUrl",
               ),
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Tiempo restante reportado por el endpoint",
+            detail = "HTTP $status en $cleanUrl devolvió tiempo restante",
             attemptsMade = attempt,
           )
         parsed.looksLikeActiveSessionPage ->
           PortalQueryProbe(
             outcome = PortalQueryOutcome.ACTIVE_CONFIRMED,
-            remainingTime = RemainingTimeResult.Unavailable("Sesión activa reportada sin valor numérico de tiempo restante."),
+            remainingTime = RemainingTimeResult.Unavailable("Sesión activa confirmada en $cleanUrl sin contador legible."),
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Sesión activa confirmada sin contador legible",
+            detail = "HTTP $status en $cleanUrl confirmó sesión activa",
+            attemptsMade = attempt,
+          )
+        parsed.looksLikeSessionExpiredPage ->
+          PortalQueryProbe(
+            outcome = PortalQueryOutcome.EXPIRED_CONFIRMED,
+            remainingTime = RemainingTimeResult.Unavailable("El portal en $cleanUrl indicó sesión expirada."),
+            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+            detail = "HTTP $status en $cleanUrl confirmó expiración",
+            attemptsMade = attempt,
+          )
+        !isPortalFallback && (status in 300..399 || hasLoginForm) ->
+          PortalQueryProbe(
+            outcome = PortalQueryOutcome.EXPIRED_CONFIRMED,
+            remainingTime = RemainingTimeResult.Unavailable("Consulta en $cleanUrl redirigió o devolvió formulario de login."),
+            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+            detail = "HTTP $status en $cleanUrl solicitó nueva autenticación",
+            attemptsMade = attempt,
+          )
+        isPortalFallback && hasLoginForm ->
+          PortalQueryProbe(
+            outcome = PortalQueryOutcome.UNAVAILABLE_OR_PENDING,
+            remainingTime =
+              RemainingTimeResult.Unavailable(
+                "La entrada del portal ($cleanUrl) mostró formulario de login y no expuso página/endpoint de consulta de sesión.",
+              ),
+            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+            detail = "Fallback HTTP $status en $cleanUrl mostró formulario sin confirmar estado; configure o capture endpoint de consulta",
             attemptsMade = attempt,
           )
         status >= 500 || status == 404 || status == 400 ->
           PortalQueryProbe(
             outcome = PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR,
-            remainingTime = RemainingTimeResult.Unavailable("HTTP $status en endpoint de consulta."),
+            remainingTime = RemainingTimeResult.Unavailable("HTTP $status en $cleanUrl."),
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "HTTP $status en endpoint de consulta",
+            detail = "HTTP $status en $cleanUrl",
             attemptsMade = attempt,
           )
         else ->
           PortalQueryProbe(
             outcome = PortalQueryOutcome.UNEXPECTED_OR_CONTRADICTORY,
-            remainingTime = RemainingTimeResult.Unavailable("Respuesta inesperada HTTP $status."),
+            remainingTime = RemainingTimeResult.Unavailable("Respuesta inesperada HTTP $status en $cleanUrl."),
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Respuesta ambigua HTTP $status",
+            detail = "Respuesta ambigua HTTP $status en $cleanUrl (hints=${parsed.hints.take(2).joinToString()})",
             attemptsMade = attempt,
           )
       }
@@ -576,6 +660,8 @@ class NautaClient(
         detail = e.javaClass.simpleName,
         attemptsMade = attempt,
       )
+    } finally {
+      sensitiveValues.forEach { logger.unregisterSecret(it) }
     }
   }
 
@@ -632,6 +718,36 @@ class NautaClient(
       response = httpClient.get(currentUrl)
     }
 
+    return FollowChainResult(finalResponse = response, finalUrl = currentUrl, hops = hops)
+  }
+
+  private suspend fun followGetWithParams(
+    startUrl: String,
+    extraParams: Map<String, String>,
+  ): FollowChainResult {
+    val hops = mutableListOf<RedirectHop>()
+    var currentUrl = startUrl
+    var response =
+      httpClient.get(currentUrl) {
+        extraParams.forEach { (k, v) -> parameter(k, v) }
+      }
+    var step = 0
+    while (response.status.value in 300..399 && step < config.maxRedirectsToFollow) {
+      step++
+      val location = response.headers[HttpHeaders.Location] ?: break
+      val resolvedNext = resolveRelativeUrl(currentUrl, location)
+      hops.add(
+        RedirectHop(
+          step = step,
+          urlWithoutQuery = stripQuery(currentUrl),
+          statusCode = response.status.value,
+          locationWithoutQuery = stripQuery(resolvedNext),
+          cookieNamesReceived = extractSetCookieNames(response),
+        ),
+      )
+      currentUrl = resolvedNext
+      response = httpClient.get(currentUrl)
+    }
     return FollowChainResult(finalResponse = response, finalUrl = currentUrl, hops = hops)
   }
 

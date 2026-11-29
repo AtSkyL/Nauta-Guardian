@@ -84,4 +84,29 @@ class HtmlPortalParserTest {
     val parsed = HtmlPortalParser.parse("02:10:05", "https://secure.etecsa.net:8443/EtecsaQueryServlet")
     assertEquals(7805L, parsed.verifiedRemainingSeconds)
   }
+
+  @Test
+  fun `prioritizes online_do or QueryServlet over generic xmlns URLs and extracts script ATTRIBUTE_UUID when present`() {
+    val html =
+      """
+      <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><link href="https://secure.etecsa.net:8443/css/style.css" /></head>
+        <body>
+          <script>
+            var ATTRIBUTE_UUID = "uuid_live_987";
+            window.open("/web/online.do?CSRFHW=csrf_1&wlanuserip=10.2.2.3&ATTRIBUTE_UUID=uuid_live_987");
+          </script>
+        </body>
+      </html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443/LoginServlet")
+    assertEquals(
+      "https://secure.etecsa.net:8443/web/online.do?CSRFHW=csrf_1&wlanuserip=10.2.2.3&ATTRIBUTE_UUID=uuid_live_987",
+      parsed.queryEndpointCandidate,
+    )
+    assertEquals("uuid_live_987", parsed.observedParameters["ATTRIBUTE_UUID"]?.value)
+    assertEquals(FieldOrigin.OBSERVED_CURRENT_PORTAL, parsed.observedParameters["ATTRIBUTE_UUID"]?.origin)
+    assertTrue(parsed.looksLikeActiveSessionPage)
+  }
 }

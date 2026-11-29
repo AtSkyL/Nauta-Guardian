@@ -49,6 +49,7 @@ data class NautaGuardianUiState(
   val passwordInput: String = "",
   val isAuthenticating: Boolean = false,
   val authResult: NautaAuthResult? = null,
+  val queryEndpointInput: String = "",
   val isQueryingSession: Boolean = false,
   val sessionQueryResult: SessionQueryResult? = null,
   val logs: List<SanitizedLogEntry> = emptyList(),
@@ -198,6 +199,10 @@ class NautaGuardianViewModel(
     }
   }
 
+  fun updateQueryEndpoint(value: String) {
+    internalState.update { it.copy(queryEndpointInput = value) }
+  }
+
   fun querySessionStatus() {
     val current = internalState.value
     if (current.isQueryingSession) return
@@ -206,6 +211,7 @@ class NautaGuardianViewModel(
       val result =
         nautaClient.querySessionStatus(
           internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
+          queryEndpointOverride = current.queryEndpointInput.trim().takeIf { it.isNotEmpty() },
         )
       internalState.update { it.copy(isQueryingSession = false, sessionQueryResult = result) }
     }

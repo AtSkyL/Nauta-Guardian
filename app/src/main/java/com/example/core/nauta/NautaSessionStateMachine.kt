@@ -69,12 +69,12 @@ object NautaSessionStateMachine {
 
     val decision =
       when {
-        authInProgressOrCooldown -> AutoReauthDecision.BLOCKED_AUTH_IN_PROGRESS_OR_COOLDOWN
-        state == NautaSessionState.EXPIRED_VERIFIED -> AutoReauthDecision.ALLOWED_EXPIRED_VERIFIED
         state == NautaSessionState.ACTIVE_VERIFIED -> AutoReauthDecision.BLOCKED_ACTIVE_VERIFIED
         state == NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED ->
           AutoReauthDecision.BLOCKED_INTERNET_AVAILABLE_WAIT
-        else -> AutoReauthDecision.BLOCKED_INCONCLUSIVE
+        state == NautaSessionState.INCONCLUSIVE -> AutoReauthDecision.BLOCKED_INCONCLUSIVE
+        authInProgressOrCooldown -> AutoReauthDecision.BLOCKED_AUTH_IN_PROGRESS_OR_COOLDOWN
+        else -> AutoReauthDecision.ALLOWED_EXPIRED_VERIFIED
       }
 
     val note =

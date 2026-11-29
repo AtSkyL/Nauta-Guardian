@@ -184,6 +184,7 @@ fun NautaGuardianApp(
                 onPasswordChanged = viewModel::updatePassword,
                 onClearCredentials = viewModel::clearCredentials,
                 onRunAuthTest = viewModel::runAuthenticationTest,
+                onQueryEndpointChanged = viewModel::updateQueryEndpoint,
                 onQuerySession = viewModel::querySessionStatus,
                 modifier = contentModifier,
               )

@@ -1,0 +1,261 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.android.network.NetworkInspector
+import com.example.android.network.NetworkSnapshot
+import com.example.core.connectivity.InternetCheckResult
+import com.example.core.connectivity.InternetChecker
+import com.example.core.connectivity.InternetCheckerConfig
+import com.example.core.connectivity.ProbeEndpoint
+import com.example.core.logging.DiagnosticLogger
+import com.example.core.logging.InMemoryDiagnosticLogger
+import com.example.core.logging.LogSeverity
+import com.example.core.logging.SanitizedLogEntry
+import com.example.core.nauta.NautaAuthResult
+import com.example.core.nauta.NautaClient
+import com.example.core.nauta.NautaClientConfig
+import com.example.core.nauta.PortalInspectionResult
+import com.example.core.nauta.SessionQueryResult
+import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class Fase1Tab {
+  MONITOR,
+  PORTAL,
+  REPORT,
+}
+
+data class NautaGuardianUiState(
+  val activeTab: Fase1Tab = Fase1Tab.MONITOR,
+  val targetSsidInput: String = "WIFI_ETECSA",
+  val networkSnapshot: NetworkSnapshot = NetworkSnapshot(),
+  val customEndpointInput: String = "",
+  val probeEndpoints: List<ProbeEndpoint> = InternetCheckerConfig.defaultEndpoints(),
+  val isCheckingInternet: Boolean = false,
+  val internetResult: InternetCheckResult? = null,
+  val portalUrlInput: String = NautaClientConfig.DEFAULT_PORTAL_URL,
+  val isInspectingPortal: Boolean = false,
+  val portalInspectionResult: PortalInspectionResult? = null,
+  val usernameInput: String = "",
+  val passwordInput: String = "",
+  val isAuthenticating: Boolean = false,
+  val authResult: NautaAuthResult? = null,
+  val isQueryingSession: Boolean = false,
+  val sessionQueryResult: SessionQueryResult? = null,
+  val logs: List<SanitizedLogEntry> = emptyList(),
+)
+
+class NautaGuardianViewModel(
+  application: Application,
+  private val logger: DiagnosticLogger,
+  engineFactory: () -> HttpClientEngine,
+) : AndroidViewModel(application) {
+
+  @Suppress("unused")
+  constructor(application: Application) : this(
+    application = application,
+    logger = InMemoryDiagnosticLogger(),
+    engineFactory = { OkHttp.create() },
+  )
+
+  private val engine: HttpClientEngine = engineFactory()
+  private val networkInspector = NetworkInspector(application, logger)
+  private val internetChecker = InternetChecker(engine, logger)
+  private val nautaClient = NautaClient(engine, internetChecker, logger)
+
+  private val internalState = MutableStateFlow(NautaGuardianUiState())
+
+  val uiState: StateFlow<NautaGuardianUiState> =
+    combine(internalState, networkInspector.snapshot, logger.entries) { state, netSnap, logs ->
+      state.copy(networkSnapshot = netSnap, logs = logs)
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = NautaGuardianUiState(),
+    )
+
+  init {
+    networkInspector.startMonitoring()
+    logger.log(
+      "Fase1",
+      LogSeverity.INFO,
+      "Prueba técnica iniciada. TLS validado estrictamente; credenciales sin almacenamiento persistente.",
+    )
+  }
+
+  fun selectTab(tab: Fase1Tab) {
+    internalState.update { it.copy(activeTab = tab) }
+  }
+
+  fun updateTargetSsid(value: String) {
+    internalState.update { it.copy(targetSsidInput = value) }
+    networkInspector.setTargetSsid(value)
+  }
+
+  fun refreshNetworkState() {
+    networkInspector.refreshSnapshot("Verificación manual de estado de red")
+  }
+
+  fun onPermissionResult(granted: Boolean) {
+    logger.log(
+      "Permisos",
+      if (granted) LogSeverity.SUCCESS else LogSeverity.WARNING,
+      if (granted) "Permiso de ubicación concedido para lectura de SSID."
+      else "Permiso de ubicación denegado; el SSID puede aparecer como <unknown ssid>.",
+    )
+    networkInspector.refreshSnapshot(
+      if (granted) "Permiso de ubicación concedido" else "Permiso de ubicación denegado",
+    )
+  }
+
+  fun updateCustomEndpointInput(value: String) {
+    internalState.update { it.copy(customEndpointInput = value) }
+  }
+
+  fun addProbeEndpoint() {
+    val raw = internalState.value.customEndpointInput.trim()
+    if (raw.isEmpty()) return
+    val normalizedUrl = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+    val newProbe =
+      ProbeEndpoint(
+        id = "custom_${internalState.value.probeEndpoints.size + 1}",
+        url = normalizedUrl,
+        expectedStatusCode = 204,
+      )
+    internalState.update {
+      it.copy(
+        probeEndpoints = it.probeEndpoints + newProbe,
+        customEndpointInput = "",
+      )
+    }
+    logger.log("InternetChecker", LogSeverity.INFO, "Sonda personalizada añadida: $normalizedUrl")
+  }
+
+  fun resetProbeEndpoints() {
+    internalState.update {
+      it.copy(probeEndpoints = InternetCheckerConfig.defaultEndpoints())
+    }
+  }
+
+  fun runInternetCheck() {
+    if (internalState.value.isCheckingInternet) return
+    val endpoints = internalState.value.probeEndpoints
+    internalState.update { it.copy(isCheckingInternet = true) }
+    viewModelScope.launch {
+      val result = internetChecker.check(InternetCheckerConfig(endpoints = endpoints))
+      internalState.update { it.copy(isCheckingInternet = false, internetResult = result) }
+    }
+  }
+
+  fun updatePortalUrl(value: String) {
+    internalState.update { it.copy(portalUrlInput = value) }
+  }
+
+  fun inspectPortal() {
+    if (internalState.value.isInspectingPortal) return
+    val url = internalState.value.portalUrlInput.trim().ifEmpty { NautaClientConfig.DEFAULT_PORTAL_URL }
+    internalState.update { it.copy(isInspectingPortal = true) }
+    viewModelScope.launch {
+      val result = nautaClient.inspectPortal(url)
+      internalState.update { it.copy(isInspectingPortal = false, portalInspectionResult = result) }
+    }
+  }
+
+  fun updateUsername(value: String) {
+    internalState.update { it.copy(usernameInput = value) }
+  }
+
+  fun updatePassword(value: String) {
+    internalState.update { it.copy(passwordInput = value) }
+  }
+
+  fun clearCredentials() {
+    internalState.update { it.copy(usernameInput = "", passwordInput = "") }
+    logger.log("NautaClient", LogSeverity.INFO, "Credenciales temporales limpiadas de memoria.")
+  }
+
+  fun runAuthenticationTest() {
+    val current = internalState.value
+    if (current.isAuthenticating) return
+    internalState.update { it.copy(isAuthenticating = true) }
+    viewModelScope.launch {
+      val result =
+        nautaClient.authenticate(
+          username = current.usernameInput.trim(),
+          password = current.passwordInput,
+          internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
+        )
+      internalState.update { it.copy(isAuthenticating = false, authResult = result) }
+    }
+  }
+
+  fun querySessionStatus() {
+    if (internalState.value.isQueryingSession) return
+    internalState.update { it.copy(isQueryingSession = true) }
+    viewModelScope.launch {
+      val result = nautaClient.querySessionStatus()
+      internalState.update { it.copy(isQueryingSession = false, sessionQueryResult = result) }
+    }
+  }
+
+  fun clearLogs() {
+    logger.clear()
+  }
+
+  fun buildSanitizedReportText(): String {
+    val s = uiState.value
+    val sb = StringBuilder()
+    sb.appendLine("=== NAUTA GUARDIAN — INFORME FASE 1 (SANITIZADO) ===")
+    sb.appendLine("Wi-Fi conectada: ${s.networkSnapshot.isWifiConnected}")
+    sb.appendLine("SSID objetivo: ${s.networkSnapshot.targetSsid}")
+    sb.appendLine("SSID actual: ${s.networkSnapshot.ssidState}")
+    sb.appendLine("Coincidencia SSID: ${s.networkSnapshot.ssidMatch}")
+    sb.appendLine("Enlace local: ${s.networkSnapshot.localLinkSummary}")
+    sb.appendLine("Validación sistema: ${s.networkSnapshot.isSystemValidated}")
+    sb.appendLine("Comprobación Internet: ${s.internetResult?.let { it::class.simpleName } ?: "No ejecutada"}")
+    when (val insp = s.portalInspectionResult) {
+      is PortalInspectionResult.Success -> {
+        val r = insp.report
+        sb.appendLine("Inspección portal: HTTP ${r.finalHttpStatus} -> ${r.finalUrlWithoutQuery}")
+        sb.appendLine("Estado protocolo: ${r.verificationStatus}")
+        sb.appendLine("TLS: ${r.tlsObservation.summary}")
+        sb.appendLine("Cookies (solo nombres): ${r.cookieNamesOnly.joinToString()}")
+        sb.appendLine("Formularios detectados: ${r.forms.size}")
+        r.forms.forEachIndexed { idx, f ->
+          sb.appendLine(
+            "  Form #$idx: method=${f.method}, action=${f.actionUrl}, userField=${f.usernameFieldCandidate}, passField=${f.passwordFieldCandidate}, fields=${f.fields.map { "${it.name}:${it.type}" }}",
+          )
+        }
+      }
+      is PortalInspectionResult.NetworkError ->
+        sb.appendLine("Inspección portal: Error red (${insp.causeType}): ${insp.message}")
+      is PortalInspectionResult.TlsError ->
+        sb.appendLine("Inspección portal: Error TLS: ${insp.reason}")
+      null -> sb.appendLine("Inspección portal: Pendiente")
+    }
+    sb.appendLine("Resultado Auth HTTP: ${s.authResult?.let { it::class.simpleName } ?: "No ejecutado"}")
+    sb.appendLine("Consulta sesión: ${s.sessionQueryResult?.let { it::class.simpleName } ?: "No ejecutada"}")
+    sb.appendLine("--- Bitácora reciente ---")
+    s.logs.takeLast(30).forEach { entry ->
+      sb.appendLine("[${entry.formattedTime}] [${entry.severity}] ${entry.tag}: ${entry.message}")
+    }
+    return sb.toString()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    networkInspector.stopMonitoring()
+    nautaClient.close()
+    internetChecker.close()
+    engine.close()
+  }
+}

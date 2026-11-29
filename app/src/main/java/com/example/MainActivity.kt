@@ -1,0 +1,216 @@
+package com.example
+
+import android.Manifest
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Assessment
+import androidx.compose.material.icons.filled.Http
+import androidx.compose.material.icons.filled.WifiFind
+import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Http
+import androidx.compose.material.icons.outlined.WifiFind
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.Fase1Tab
+import com.example.ui.NautaGuardianViewModel
+import com.example.ui.screens.DiagnosticReportScreen
+import com.example.ui.screens.NetworkMonitorScreen
+import com.example.ui.screens.PortalTestScreen
+import com.example.ui.theme.NautaGuardianTheme
+
+class MainActivity : ComponentActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    setContent {
+      NautaGuardianTheme {
+        NautaGuardianApp()
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NautaGuardianApp(
+  viewModel: NautaGuardianViewModel = viewModel(),
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+  val permissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+      val granted =
+        grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+          grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+      viewModel.onPermissionResult(granted)
+    }
+
+  val requestLocationPermissions = {
+    permissionLauncher.launch(
+      arrayOf(
+        Manifest.permission.ACCESS_FINE_LOCATION,
+        Manifest.permission.ACCESS_COARSE_LOCATION,
+      ),
+    )
+  }
+
+  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val useNavigationRail = maxWidth >= 600.dp
+
+    Scaffold(
+      modifier = Modifier.fillMaxSize(),
+      contentWindowInsets = WindowInsets.safeDrawing,
+      topBar = {
+        CenterAlignedTopAppBar(
+          title = {
+            Text(
+              text = "Nauta Guardian",
+              style = MaterialTheme.typography.titleLarge,
+            )
+          },
+          colors =
+            TopAppBarDefaults.centerAlignedTopAppBarColors(
+              containerColor = MaterialTheme.colorScheme.background,
+              titleContentColor = MaterialTheme.colorScheme.onBackground,
+            ),
+        )
+      },
+      bottomBar = {
+        if (!useNavigationRail) {
+          NavigationBar(
+            containerColor = MaterialTheme.colorScheme.surface,
+          ) {
+            Fase1Tab.entries.forEach { tab ->
+              val selected = uiState.activeTab == tab
+              NavigationBarItem(
+                selected = selected,
+                onClick = { viewModel.selectTab(tab) },
+                icon = {
+                  Icon(
+                    imageVector = tabIcon(tab, selected),
+                    contentDescription = tabLabel(tab),
+                  )
+                },
+                label = { Text(tabLabel(tab)) },
+                modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
+              )
+            }
+          }
+        }
+      },
+    ) { innerPadding ->
+      Row(
+        modifier = Modifier.fillMaxSize().padding(innerPadding),
+      ) {
+        if (useNavigationRail) {
+          NavigationRail(
+            containerColor = MaterialTheme.colorScheme.surface,
+          ) {
+            Fase1Tab.entries.forEach { tab ->
+              val selected = uiState.activeTab == tab
+              NavigationRailItem(
+                selected = selected,
+                onClick = { viewModel.selectTab(tab) },
+                icon = {
+                  Icon(
+                    imageVector = tabIcon(tab, selected),
+                    contentDescription = tabLabel(tab),
+                  )
+                },
+                label = { Text(tabLabel(tab)) },
+                modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}"),
+              )
+            }
+          }
+        }
+
+        Box(
+          contentAlignment = Alignment.TopCenter,
+          modifier = Modifier.weight(1f).fillMaxSize(),
+        ) {
+          val contentModifier = Modifier.fillMaxWidth().widthIn(max = 720.dp)
+          when (uiState.activeTab) {
+            Fase1Tab.MONITOR ->
+              NetworkMonitorScreen(
+                uiState = uiState,
+                onTargetSsidChanged = viewModel::updateTargetSsid,
+                onRefreshNetwork = viewModel::refreshNetworkState,
+                onRequestLocationPermission = requestLocationPermissions,
+                onCustomEndpointChanged = viewModel::updateCustomEndpointInput,
+                onAddEndpoint = viewModel::addProbeEndpoint,
+                onResetEndpoints = viewModel::resetProbeEndpoints,
+                onRunInternetCheck = viewModel::runInternetCheck,
+                modifier = contentModifier,
+              )
+            Fase1Tab.PORTAL ->
+              PortalTestScreen(
+                uiState = uiState,
+                onPortalUrlChanged = viewModel::updatePortalUrl,
+                onInspectPortal = viewModel::inspectPortal,
+                onUsernameChanged = viewModel::updateUsername,
+                onPasswordChanged = viewModel::updatePassword,
+                onClearCredentials = viewModel::clearCredentials,
+                onRunAuthTest = viewModel::runAuthenticationTest,
+                onQuerySession = viewModel::querySessionStatus,
+                modifier = contentModifier,
+              )
+            Fase1Tab.REPORT ->
+              DiagnosticReportScreen(
+                uiState = uiState,
+                onClearLogs = viewModel::clearLogs,
+                buildReportText = viewModel::buildSanitizedReportText,
+                modifier = contentModifier,
+              )
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun tabLabel(tab: Fase1Tab): String =
+  when (tab) {
+    Fase1Tab.MONITOR -> "Monitor"
+    Fase1Tab.PORTAL -> "Portal"
+    Fase1Tab.REPORT -> "Informe"
+  }
+
+private fun tabIcon(tab: Fase1Tab, selected: Boolean) =
+  when (tab) {
+    Fase1Tab.MONITOR -> if (selected) Icons.Filled.WifiFind else Icons.Outlined.WifiFind
+    Fase1Tab.PORTAL -> if (selected) Icons.Filled.Http else Icons.Outlined.Http
+    Fase1Tab.REPORT -> if (selected) Icons.Filled.Assessment else Icons.Outlined.Assessment
+  }

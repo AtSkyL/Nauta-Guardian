@@ -1,0 +1,6 @@
+{
+  "name": "Nauta Guardian",
+  "description": "Fase 1 - Prueba técnica de detección Wi-Fi, verificación real de conectividad y cliente HTTP experimental para el portal cautivo ETECSA NAUTA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -46,8 +46,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.nauta.NautaAuthResult
+import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationStatus
+import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import com.example.ui.NautaGuardianUiState
 import com.example.ui.components.BadgeTone
@@ -317,6 +319,8 @@ fun PortalTestScreen(
                 BadgeTone.WARNING,
                 res.diagnosticSummary,
               )
+            is NautaAuthResult.DuplicateOrBlocked ->
+              Triple("Autenticación bloqueada", BadgeTone.WARNING, res.reason)
             is NautaAuthResult.NetworkError ->
               Triple("Error de red (${res.causeType})", BadgeTone.ERROR, res.message)
             is NautaAuthResult.TlsError ->
@@ -358,35 +362,58 @@ fun PortalTestScreen(
         null -> {
           Text(
             text =
-              "Si el portal no expone tiempo restante de forma verificable en vivo, se reportará explícitamente como pendiente.",
+              "Evalúa conectividad 204 y estado del portal por separado. Una respuesta 204 nunca se interpreta como sesión NAUTA activa confirmada.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        is SessionQueryResult.StatusRetrieved -> {
-          StatusPill(label = "Datos verificados del portal", tone = BadgeTone.SUCCESS)
+        is SessionQueryResult.StatusEvaluated -> {
+          val info = sessionRes.info
+          val stateTone =
+            when (info.state) {
+              NautaSessionState.ACTIVE_VERIFIED -> BadgeTone.SUCCESS
+              NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED -> BadgeTone.INFO
+              NautaSessionState.EXPIRED_VERIFIED -> BadgeTone.ERROR
+              NautaSessionState.INCONCLUSIVE -> BadgeTone.WARNING
+            }
+          StatusPill(label = info.state.name, tone = stateTone)
           TelemetryKeyValueRow(
-            label = "Estado",
-            value = sessionRes.info.status.name,
+            label = "Conectividad",
+            value = info.connectivityOutcome.name,
+            monoValue = true,
+          )
+          TelemetryKeyValueRow(
+            label = "Verificación protocolo",
+            value = info.protocolVerification.name,
+            monoValue = true,
           )
           TelemetryKeyValueRow(
             label = "Tiempo restante",
-            value = sessionRes.info.remainingSeconds?.let { "${it}s" } ?: "No expuesto",
+            value =
+              when (val rt = info.remainingTime) {
+                is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"
+                is RemainingTimeResult.Unavailable -> "UNAVAILABLE — ${rt.reason}"
+              },
+            monoValue = info.remainingTime is RemainingTimeResult.Confirmed,
+          )
+          TelemetryKeyValueRow(
+            label = "Política reauth",
+            value = info.autoReauthDecision.name,
             monoValue = true,
           )
-          TelemetryKeyValueRow(label = "Fuente", value = sessionRes.info.note)
-        }
-        is SessionQueryResult.UnsupportedOrPendingVerification -> {
-          StatusPill(label = "Pendiente de verificación en vivo", tone = BadgeTone.WARNING)
+          sessionRes.dataSessionSummary?.let { ds ->
+            TelemetryKeyValueRow(
+              label = "DataSession (memoria)",
+              value =
+                "cookies=${ds.observedCookieNames.size}, campos=${ds.capturedFields.size}",
+              monoValue = true,
+            )
+          }
           Text(
-            text = sessionRes.reason,
+            text = info.note,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-        }
-        is SessionQueryResult.NetworkError -> {
-          StatusPill(label = "Error de red", tone = BadgeTone.ERROR)
-          Text(text = sessionRes.message, style = MaterialTheme.typography.bodySmall)
         }
         is SessionQueryResult.TlsError -> {
           StatusPill(label = "Error TLS", tone = BadgeTone.ERROR)

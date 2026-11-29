@@ -1,15 +1,17 @@
 package com.example
 
+import com.example.core.nauta.FieldOrigin
 import com.example.core.nauta.HtmlPortalParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HtmlPortalParserTest {
 
   @Test
-  fun `extracts form fields and redacts sensitive hidden or password values`() {
+  fun `extracts form fields and tags observed portal origin without inventing ATTRIBUTE_UUID`() {
     val html =
       """
       <html>
@@ -38,10 +40,14 @@ class HtmlPortalParserTest {
     assertFalse(form.nonSensitiveHiddenDefaults.containsKey("CSRFHW"))
     assertEquals("10.10.10.2", form.nonSensitiveHiddenDefaults["wlanuserip"])
     assertEquals("secret_csrf_123", parsed.rawHiddenDefaultsByFormIndex[0]?.get("CSRFHW"))
+
+    assertEquals(FieldOrigin.OBSERVED_CURRENT_PORTAL, parsed.observedParameters["CSRFHW"]?.origin)
+    assertEquals(FieldOrigin.OBSERVED_CURRENT_PORTAL, parsed.observedParameters["wlanuserip"]?.origin)
+    assertNull(parsed.observedParameters["ATTRIBUTE_UUID"])
   }
 
   @Test
-  fun `detects active session cue when no password field exists`() {
+  fun `detects active session cue and remaining time when no password field exists`() {
     val html =
       """
       <html><body>
@@ -53,6 +59,29 @@ class HtmlPortalParserTest {
 
     val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443/status")
     assertTrue(parsed.looksLikeActiveSessionPage)
+    assertFalse(parsed.looksLikeSessionExpiredPage)
     assertEquals(5100L, parsed.verifiedRemainingSeconds)
+  }
+
+  @Test
+  fun `detects explicit session expired cues`() {
+    val html =
+      """
+      <html><body>
+        <h2>Sesión expirada</h2>
+        <p>Su tiempo de navegación ha finalizado.</p>
+      </body></html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443/status")
+    assertTrue(parsed.looksLikeSessionExpiredPage)
+    assertFalse(parsed.looksLikeActiveSessionPage)
+    assertNull(parsed.verifiedRemainingSeconds)
+  }
+
+  @Test
+  fun `parses plain HH_MM_SS servlet time response`() {
+    val parsed = HtmlPortalParser.parse("02:10:05", "https://secure.etecsa.net:8443/EtecsaQueryServlet")
+    assertEquals(7805L, parsed.verifiedRemainingSeconds)
   }
 }

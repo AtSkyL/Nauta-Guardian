@@ -4,10 +4,17 @@ import com.example.core.connectivity.InternetChecker
 import com.example.core.connectivity.InternetCheckerConfig
 import com.example.core.connectivity.ProbeEndpoint
 import com.example.core.logging.InMemoryDiagnosticLogger
+import com.example.core.nauta.AutoReauthDecision
+import com.example.core.nauta.ConnectivityOutcome
+import com.example.core.nauta.FieldOrigin
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
+import com.example.core.nauta.NautaClientConfig
+import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
+import com.example.core.nauta.ProtocolVerificationCondition
 import com.example.core.nauta.ProtocolVerificationStatus
+import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -16,7 +23,10 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import java.io.IOException
 import javax.net.ssl.SSLHandshakeException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,6 +44,7 @@ class NautaClientTest {
     <html><body>
       <form action="/auth/submit" method="POST">
         <input type="hidden" name="csrf" value="tok_abc_999" />
+        <input type="hidden" name="wlanuserip" value="10.10.10.2" />
         <input type="text" name="username" />
         <input type="password" name="password" />
       </form>
@@ -53,7 +64,7 @@ class NautaClientTest {
   }
 
   @Test
-  fun `matrix 1 - success requires inspection, cookie handling, and post-auth 204 verification`() =
+  fun `matrix 1 - success inspects, retains cookies, builds observational DataSession without username, and checks 204`() =
     runTest {
       val logger = InMemoryDiagnosticLogger()
       var authenticated = false
@@ -72,7 +83,7 @@ class NautaClientTest {
               assertTrue("Cookie must be sent back on submit", cookieHeader.contains("JSESSIONID"))
               authenticated = true
               respond(
-                content = "<html><body>Sesión iniciada</body></html>",
+                content = "<html><body>Sesión iniciada. Tiempo restante: 01:00:00</body></html>",
                 status = HttpStatusCode.OK,
               )
             }
@@ -102,9 +113,16 @@ class NautaClientTest {
 
       val auth = client.authenticate("user@nauta.com.cu", "MySecretPass123", internetCheckConfig = probeConfig)
       assertTrue(auth is NautaAuthResult.Authenticated)
-      assertTrue((auth as NautaAuthResult.Authenticated).verifiedInternet)
+      val authOk = auth as NautaAuthResult.Authenticated
+      assertTrue(authOk.verifiedInternet)
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, authOk.sessionInfo?.state)
+      assertTrue(authOk.sessionInfo?.remainingTime is RemainingTimeResult.Confirmed)
 
-      // Ensure zero secret leakage in logs
+      val ds = authOk.dataSession!!
+      assertFalse(ds.capturedFields.containsKey("username"))
+      assertEquals(FieldOrigin.OBSERVED_CURRENT_PORTAL, ds.capturedFields["csrf"]?.origin)
+      assertFalse(ds.sanitizedFieldSummary().values.joinToString().contains("tok_abc_999"))
+
       val allLogText = logger.entries.value.joinToString("\n") { it.message }
       assertFalse(allLogText.contains("MySecretPass123"))
       assertFalse(allLogText.contains("top_secret_cookie_val"))
@@ -176,13 +194,174 @@ class NautaClientTest {
   }
 
   @Test
-  fun `session query explicitly returns UnsupportedOrPendingVerification when no time was verified`() =
+  fun `when 204 succeeds and query endpoint fails retries, preserves INTERNET_AVAILABLE_SESSION_UNVERIFIED and blocks auto reauth`() =
     runTest {
       val logger = InMemoryDiagnosticLogger()
-      val engine = MockEngine { respond("", HttpStatusCode.NoContent) }
-      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      var queryHits = 0
+      var authSubmitHits = 0
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            url.contains("EtecsaQueryServlet") -> {
+              queryHits++
+              throw IOException("Query endpoint timeout")
+            }
+            url.contains("/auth/submit") -> {
+              authSubmitHits++
+              respond("<html><body>Sesión iniciada</body></html>", HttpStatusCode.OK)
+            }
+            else -> respond(sampleLoginHtml, HttpStatusCode.OK)
+          }
+        }
 
-      val session = client.querySessionStatus()
-      assertTrue(session is SessionQueryResult.UnsupportedOrPendingVerification)
+      val client =
+        NautaClient(
+          engine = engine,
+          internetChecker = InternetChecker(engine, logger),
+          logger = logger,
+          config =
+            NautaClientConfig(
+              experimentalQueryEndpoint = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+              maxSessionQueryRetries = 2,
+              sessionQueryRetryDelayMs = 0L,
+            ),
+        )
+      client.inspectPortal()
+
+      val sessionRes = client.querySessionStatus(probeConfig)
+      assertTrue(sessionRes is SessionQueryResult.StatusEvaluated)
+      val info = (sessionRes as SessionQueryResult.StatusEvaluated).info
+      assertEquals(NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED, info.state)
+      assertEquals(ConnectivityOutcome.HTTP_204_VERIFIED, info.connectivityOutcome)
+      assertEquals(ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION, info.protocolVerification)
+      assertEquals(AutoReauthDecision.BLOCKED_INTERNET_AVAILABLE_WAIT, info.autoReauthDecision)
+      assertEquals(3, info.queryAttemptsMade) // 1 initial + 2 retries
+      assertEquals(3, queryHits)
+      assertTrue(info.remainingTime is RemainingTimeResult.Unavailable)
+
+      val autoReauth = client.attemptAutoReauthIfAllowed("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+      assertTrue(autoReauth is NautaAuthResult.DuplicateOrBlocked)
+      assertEquals(0, authSubmitHits)
     }
+
+  @Test
+  fun `transient query failure recovers within bounded retry budget`() = runTest {
+    val logger = InMemoryDiagnosticLogger()
+    var queryHits = 0
+    val engine =
+      MockEngine { request ->
+        val url = request.url.toString()
+        when {
+          url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+          url.contains("EtecsaQueryServlet") -> {
+            queryHits++
+            if (queryHits == 1) throw IOException("Temporary glitch")
+            else respond("00:30:00", HttpStatusCode.OK)
+          }
+          else -> respond("", HttpStatusCode.NotFound)
+        }
+      }
+
+    val client =
+      NautaClient(
+        engine = engine,
+        internetChecker = InternetChecker(engine, logger),
+        logger = logger,
+        config =
+          NautaClientConfig(
+            experimentalQueryEndpoint = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+            maxSessionQueryRetries = 2,
+            sessionQueryRetryDelayMs = 0L,
+          ),
+      )
+
+    val res = client.querySessionStatus(probeConfig) as SessionQueryResult.StatusEvaluated
+    assertEquals(NautaSessionState.ACTIVE_VERIFIED, res.info.state)
+    assertEquals(2, res.info.queryAttemptsMade)
+    assertEquals(1800L, (res.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
+  }
+
+  @Test
+  fun `prevents simultaneous authentication requests and cooldown duplicate auto reauth`() = runTest {
+    val logger = InMemoryDiagnosticLogger()
+    val firstSubmitStarted = CompletableDeferred<Unit>()
+    val releaseFirstSubmit = CompletableDeferred<Unit>()
+    var submitCount = 0
+    var portalExpired = true
+    var currentTimeMs = 10_000L
+
+    val engine =
+      MockEngine { request ->
+        val url = request.url.toString()
+        when {
+          url.contains("/auth/submit") -> {
+            submitCount++
+            if (submitCount == 1) {
+              firstSubmitStarted.complete(Unit)
+              releaseFirstSubmit.await()
+            }
+            portalExpired = false
+            respond("<html><body>Sesión iniciada</body></html>", HttpStatusCode.OK)
+          }
+          url.contains("EtecsaQueryServlet") -> {
+            if (portalExpired) {
+              respond("<html><body>Sesión expirada</body></html>", HttpStatusCode.OK)
+            } else {
+              respond("00:15:00", HttpStatusCode.OK)
+            }
+          }
+          url.contains("generate_204") -> {
+            if (portalExpired) {
+              respond("", HttpStatusCode.Found, headersOf(HttpHeaders.Location, "https://secure.etecsa.net:8443/"))
+            } else {
+              respond("", HttpStatusCode.NoContent)
+            }
+          }
+          else -> respond(sampleLoginHtml, HttpStatusCode.OK)
+        }
+      }
+
+    val client =
+      NautaClient(
+        engine = engine,
+        internetChecker = InternetChecker(engine, logger),
+        logger = logger,
+        config =
+          NautaClientConfig(
+            experimentalQueryEndpoint = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+            maxSessionQueryRetries = 0,
+            duplicateAuthCooldownMs = 5_000L,
+          ),
+        clock = { currentTimeMs },
+      )
+    client.inspectPortal()
+
+    val firstAuth = async {
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+    }
+    firstSubmitStarted.await()
+
+    // Petición simultánea debe bloquearse inmediatamente
+    val concurrentAuth = client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+    assertTrue(concurrentAuth is NautaAuthResult.DuplicateOrBlocked)
+
+    releaseFirstSubmit.complete(Unit)
+    assertTrue(firstAuth.await() is NautaAuthResult.Authenticated)
+    assertEquals(1, submitCount)
+
+    // Si vuelve a expirar dentro de la ventana de cooldown, auto-reauth queda bloqueado
+    portalExpired = true
+    currentTimeMs += 1_000L
+    val cooldownBlocked = client.attemptAutoReauthIfAllowed("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+    assertTrue(cooldownBlocked is NautaAuthResult.DuplicateOrBlocked)
+    assertEquals(1, submitCount)
+
+    // Pasado el cooldown y con EXPIRED_VERIFIED confirmado, se permite una única reautenticación
+    currentTimeMs += 6_000L
+    val allowedReauth = client.attemptAutoReauthIfAllowed("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+    assertTrue(allowedReauth is NautaAuthResult.Authenticated)
+    assertEquals(2, submitCount)
+  }
 }

@@ -7,6 +7,10 @@ data class NautaClientConfig(
   val connectTimeoutMs: Long = 5_000L,
   val requestTimeoutMs: Long = 8_000L,
   val maxRedirectsToFollow: Int = 5,
+  val maxSessionQueryRetries: Int = 2,
+  val sessionQueryRetryDelayMs: Long = 250L,
+  val duplicateAuthCooldownMs: Long = 5_000L,
+  val experimentalQueryEndpoint: String? = null,
 ) {
   companion object {
     const val DEFAULT_PORTAL_URL = "https://secure.etecsa.net:8443"
@@ -81,22 +85,110 @@ data class AuthSubmissionPlan(
   val extraFormFields: Map<String, String> = emptyMap(),
 )
 
-enum class SessionStatus {
-  ACTIVE,
-  INACTIVE,
+/**
+ * Único enum de estado de sesión en toda la arquitectura (4 estados exclusivos).
+ * Regla invariante: una respuesta HTTP 204 nunca confirma ACTIVE_VERIFIED.
+ */
+enum class NautaSessionState {
+  INTERNET_AVAILABLE_SESSION_UNVERIFIED,
+  ACTIVE_VERIFIED,
+  EXPIRED_VERIFIED,
+  INCONCLUSIVE,
+}
+
+/**
+ * Dimensión independiente de conectividad externa (InternetChecker).
+ * Un timeout nunca concluye automáticamente ausencia de Internet ni expiración.
+ */
+enum class ConnectivityOutcome {
+  HTTP_204_VERIFIED,
+  CAPTIVE_INTERCEPTED,
+  TIMEOUT_OR_NETWORK_FAILURE,
   UNKNOWN,
 }
 
-enum class SessionTimeSource {
-  PORTAL_VERIFIED,
-  UNAVAILABLE,
+/**
+ * Condición de verificación del protocolo frente al portal real en vivo.
+ * Independiente de NautaSessionState.
+ */
+enum class ProtocolVerificationCondition {
+  PENDING_LIVE_VERIFICATION,
+  VERIFIED_IN_FIELD,
 }
 
+/**
+ * Resultado independiente del tiempo restante.
+ * Nunca se calcula localmente como si fuera un dato del servidor.
+ */
+sealed class RemainingTimeResult {
+  data class Confirmed(val remainingSeconds: Long, val portalSource: String) :
+    RemainingTimeResult()
+
+  data class Unavailable(val reason: String) : RemainingTimeResult()
+}
+
+enum class FieldOrigin {
+  OBSERVED_CURRENT_PORTAL,
+  INHERITED_SUITETECSA_UNVERIFIED,
+}
+
+data class CapturedProtocolField(
+  val name: String,
+  val value: String,
+  val origin: FieldOrigin,
+  val isSensitive: Boolean,
+)
+
+/**
+ * Modelo observacional efímero en memoria.
+ * Sin persistencia en disco, sin username y sin campos hipotéticos obligatorios.
+ */
+data class DataSession(
+  val portalEntryUrl: String,
+  val loginActionUrl: String?,
+  val queryEndpointCandidate: String? = null,
+  val capturedAtEpochMs: Long,
+  val observedCookieNames: List<String> = emptyList(),
+  val capturedFields: Map<String, CapturedProtocolField> = emptyMap(),
+) {
+  fun sanitizedFieldSummary(): Map<String, String> =
+    capturedFields.mapValues { (_, field) ->
+      val preview = if (field.isSensitive) "[REDACTED]" else field.value.take(40)
+      "$preview (${field.origin.name})"
+    }
+}
+
+enum class AutoReauthDecision {
+  ALLOWED_EXPIRED_VERIFIED,
+  BLOCKED_ACTIVE_VERIFIED,
+  BLOCKED_INTERNET_AVAILABLE_WAIT,
+  BLOCKED_INCONCLUSIVE,
+  BLOCKED_AUTH_IN_PROGRESS_OR_COOLDOWN,
+}
+
+enum class PortalQueryOutcome {
+  ACTIVE_CONFIRMED,
+  EXPIRED_CONFIRMED,
+  UNAVAILABLE_OR_PENDING,
+  TIMEOUT_OR_NETWORK_ERROR,
+  UNEXPECTED_OR_CONTRADICTORY,
+}
+
+data class PortalQueryProbe(
+  val outcome: PortalQueryOutcome,
+  val remainingTime: RemainingTimeResult,
+  val protocolVerification: ProtocolVerificationCondition,
+  val detail: String,
+  val attemptsMade: Int = 0,
+)
+
 data class NautaSessionInfo(
-  val status: SessionStatus,
-  val elapsedSeconds: Long?,
-  val remainingSeconds: Long?,
-  val timeSource: SessionTimeSource,
+  val state: NautaSessionState,
+  val connectivityOutcome: ConnectivityOutcome,
+  val protocolVerification: ProtocolVerificationCondition,
+  val remainingTime: RemainingTimeResult,
+  val autoReauthDecision: AutoReauthDecision,
+  val queryAttemptsMade: Int = 0,
   val note: String,
 )
 
@@ -105,6 +197,7 @@ sealed class NautaAuthResult {
     val verifiedInternet: Boolean,
     val postAuthCheck: InternetCheckResult,
     val sessionInfo: NautaSessionInfo?,
+    val dataSession: DataSession?,
     val redirectTarget: String?,
   ) : NautaAuthResult()
 
@@ -114,10 +207,13 @@ sealed class NautaAuthResult {
     val verifiedInternet: Boolean,
     val postAuthCheck: InternetCheckResult,
     val sessionInfo: NautaSessionInfo?,
+    val dataSession: DataSession?,
   ) : NautaAuthResult()
 
   data class UnexpectedResponse(val httpStatus: Int, val diagnosticSummary: String) :
     NautaAuthResult()
+
+  data class DuplicateOrBlocked(val reason: String) : NautaAuthResult()
 
   data class NetworkError(val causeType: String, val message: String) : NautaAuthResult()
 
@@ -127,11 +223,10 @@ sealed class NautaAuthResult {
 }
 
 sealed class SessionQueryResult {
-  data class StatusRetrieved(val info: NautaSessionInfo) : SessionQueryResult()
-
-  data class UnsupportedOrPendingVerification(val reason: String) : SessionQueryResult()
-
-  data class NetworkError(val causeType: String, val message: String) : SessionQueryResult()
+  data class StatusEvaluated(
+    val info: NautaSessionInfo,
+    val dataSessionSummary: DataSession?,
+  ) : SessionQueryResult()
 
   data class TlsError(val reason: String) : SessionQueryResult()
 }

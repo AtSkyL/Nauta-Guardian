@@ -75,8 +75,8 @@ El desarrollo de esta Fase 1 se realizó en un entorno de compilación aislado s
 3. **Intercepción TLS por portales HTTP:** Si un portal cautivo intercepta HTTPS con un certificado propio no confiable para el dominio de prueba, `InternetChecker` lo clasificará como `CaptivePortalDetected` / `TLS_FAILURE`, pero la entrada al portal debe apuntar al host oficial (`secure.etecsa.net:8443`).
 
 ### Decisión sobre la consulta de tiempo restante de sesión
-- **Decisión:** `SessionTimeSource.UNAVAILABLE` por defecto; **no se infiere ni estima una duración fija**.
-- `NautaClient.querySessionStatus()` y `HtmlPortalParser` solo reportan `elapsedSeconds` o `remainingSeconds` con marca `PORTAL_VERIFIED` si el HTML/respuesta del portal expone explícitamente un contador verificable tras la captura en vivo. En caso contrario, devuelven `SessionQueryResult.UnsupportedOrPendingVerification`.
+- **Decisión:** `RemainingTimeResult.Unavailable` por defecto; **no se infiere ni estima una duración fija**.
+- `NautaClient.querySessionStatus()` separa conectividad externa (`ConnectivityOutcome`), condición de verificación (`ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION`) y los 4 estados únicos de `NautaSessionState` (`INTERNET_AVAILABLE_SESSION_UNVERIFIED`, `ACTIVE_VERIFIED`, `EXPIRED_VERIFIED`, `INCONCLUSIVE`). Véase el análisis completo en `docs/SUITETECSA_PROTOCOL_ANALYSIS.md`.
 
 ---
 

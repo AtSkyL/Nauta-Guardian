@@ -199,10 +199,14 @@ class NautaGuardianViewModel(
   }
 
   fun querySessionStatus() {
-    if (internalState.value.isQueryingSession) return
+    val current = internalState.value
+    if (current.isQueryingSession) return
     internalState.update { it.copy(isQueryingSession = true) }
     viewModelScope.launch {
-      val result = nautaClient.querySessionStatus()
+      val result =
+        nautaClient.querySessionStatus(
+          internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
+        )
       internalState.update { it.copy(isQueryingSession = false, sessionQueryResult = result) }
     }
   }
@@ -243,7 +247,21 @@ class NautaGuardianViewModel(
       null -> sb.appendLine("Inspección portal: Pendiente")
     }
     sb.appendLine("Resultado Auth HTTP: ${s.authResult?.let { it::class.simpleName } ?: "No ejecutado"}")
-    sb.appendLine("Consulta sesión: ${s.sessionQueryResult?.let { it::class.simpleName } ?: "No ejecutada"}")
+    when (val q = s.sessionQueryResult) {
+      is SessionQueryResult.StatusEvaluated -> {
+        val info = q.info
+        sb.appendLine(
+          "Consulta sesión: state=${info.state.name}, conectividad=${info.connectivityOutcome.name}, protocolo=${info.protocolVerification.name}, reauth=${info.autoReauthDecision.name}, intentos=${info.queryAttemptsMade}",
+        )
+        q.dataSessionSummary?.let { ds ->
+          sb.appendLine(
+            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, campos=${ds.sanitizedFieldSummary()}",
+          )
+        }
+      }
+      is SessionQueryResult.TlsError -> sb.appendLine("Consulta sesión: Error TLS (${q.reason})")
+      null -> sb.appendLine("Consulta sesión: No ejecutada")
+    }
     sb.appendLine("--- Bitácora reciente ---")
     s.logs.takeLast(30).forEach { entry ->
       sb.appendLine("[${entry.formattedTime}] [${entry.severity}] ${entry.tag}: ${entry.message}")

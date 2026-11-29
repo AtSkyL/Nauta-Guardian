@@ -122,4 +122,27 @@ class HtmlPortalParserTest {
     assertFalse(parsed.looksLikeSessionExpiredPage)
     assertFalse(parsed.sanitizedResponseSnippet.orEmpty().contains("secret_token_999"))
   }
+
+  @Test
+  fun `extracts JS redirect target and sanitizes script alerts and script URL params`() {
+    val html =
+      """
+      <html><body>
+        <script>
+          alert("El usuario ya está conectado token=secret_alert_1");
+          location.replace("/nauta_etecsa/OnlineURL/pc_index.jsp?ATTRIBUTE_UUID=uuid_hidden_111");
+        </script>
+      </body></html>
+      """.trimIndent()
+
+    val parsed = HtmlPortalParser.parse(html, "https://secure.etecsa.net:8443//LoginServlet")
+    assertEquals(
+      "https://secure.etecsa.net:8443/nauta_etecsa/OnlineURL/pc_index.jsp?ATTRIBUTE_UUID=uuid_hidden_111",
+      parsed.redirectTargetCandidate,
+    )
+    assertEquals("uuid_hidden_111", parsed.observedParameters["ATTRIBUTE_UUID"]?.value)
+    assertTrue(parsed.scriptAlerts.single().contains("El usuario ya está conectado"))
+    assertFalse(parsed.scriptAlerts.single().contains("secret_alert_1"))
+    assertTrue(parsed.hints.any { it.contains("pc_index.jsp") && !it.contains("uuid_hidden_111") })
+  }
 }

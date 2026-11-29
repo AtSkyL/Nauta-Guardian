@@ -60,10 +60,34 @@ class NautaClient(
     logger.log("NautaClient", LogSeverity.INFO, "Iniciando inspección HTTP de portal: $entryUrl")
     return try {
       val chainResult = followGetWithTrace(entryUrl, config.maxRedirectsToFollow)
-      val finalResponse = chainResult.finalResponse
-      val finalUrl = chainResult.finalUrl
-      val body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
-      val parsed = HtmlPortalParser.parse(body, finalUrl)
+      var finalResponse = chainResult.finalResponse
+      var finalUrl = chainResult.finalUrl
+      var allHops = chainResult.hops
+      var body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
+      var parsed = HtmlPortalParser.parse(body, finalUrl)
+
+      if (parsed.forms.isEmpty()) {
+        val htmlRedirect = parsed.redirectTargetCandidate
+        if (htmlRedirect != null && isSameHost(finalUrl, htmlRedirect)) {
+          val jsFollow = runCatching { followGetWithTrace(htmlRedirect, 2) }.getOrNull()
+          if (jsFollow != null) {
+            finalResponse = jsFollow.finalResponse
+            finalUrl = jsFollow.finalUrl
+            allHops =
+              allHops +
+                RedirectHop(
+                  step = allHops.size + 1,
+                  urlWithoutQuery = stripQuery(htmlRedirect),
+                  statusCode = finalResponse.status.value,
+                  locationWithoutQuery = stripQuery(finalUrl),
+                  cookieNamesReceived = collectCookieNamesOnly(finalUrl, jsFollow.hops),
+                ) +
+                jsFollow.hops
+            body = runCatching { finalResponse.bodyAsText() }.getOrDefault("")
+            parsed = HtmlPortalParser.parse(body, finalUrl)
+          }
+        }
+      }
 
       val loginFormIndex =
         parsed.forms.indexOfFirst { it.usernameFieldCandidate != null && it.passwordFieldCandidate != null }
@@ -87,7 +111,7 @@ class NautaClient(
       }
       lastInspectedEntryUrl = entryUrl
 
-      val allCookies = collectCookieNamesOnly(finalUrl, chainResult.hops)
+      val allCookies = collectCookieNamesOnly(finalUrl, allHops)
       lastDataSession =
         DataSession(
           portalEntryUrl = entryUrl,
@@ -123,7 +147,7 @@ class NautaClient(
           entryUrl = entryUrl,
           finalUrlWithoutQuery = stripQuery(finalUrl),
           finalHttpStatus = finalResponse.status.value,
-          redirectChain = chainResult.hops,
+          redirectChain = allHops,
           tlsObservation =
             TlsObservation(
               isHttps = finalUrl.startsWith("https://", ignoreCase = true),
@@ -267,29 +291,115 @@ class NautaClient(
 
       val submitResponse = executeSubmission(plan, username, password)
       val followed = followAfterSubmissionIfRedirect(submitResponse, plan.targetUrl)
-      val statusCode = followed.finalResponse.status.value
-      val bodyText = runCatching { followed.finalResponse.bodyAsText() }.getOrDefault("")
-      val parsed = HtmlPortalParser.parse(bodyText, followed.finalUrl)
+      var effectiveStatusCode = followed.finalResponse.status.value
+      var effectiveUrl = followed.finalUrl
+      var effectiveBody = runCatching { followed.finalResponse.bodyAsText() }.getOrDefault("")
+      var effectiveParsed = HtmlPortalParser.parse(effectiveBody, effectiveUrl)
+      val allPostHops = followed.hops.toMutableList()
 
-      if (parsed.looksLikeLoginRejected) {
-        logger.log("NautaClient", LogSeverity.WARNING, "Portal rechazó credenciales (HTTP $statusCode).")
+      if (allPostHops.isNotEmpty()) {
+        val hopSummary =
+          allPostHops.joinToString(" -> ") {
+            "${it.statusCode}:${it.locationWithoutQuery ?: it.urlWithoutQuery}"
+          }
+        logger.log("NautaClient", LogSeverity.INFO, "Redirecciones HTTP post-auth: $hopSummary")
+      }
+
+      if (effectiveParsed.looksLikeLoginRejected) {
+        logger.log("NautaClient", LogSeverity.WARNING, "Portal rechazó credenciales (HTTP $effectiveStatusCode).")
         return NautaAuthResult.InvalidCredentials(
-          parsed.rejectedReason ?: "El portal rechazó las credenciales proporcionadas.",
+          effectiveParsed.rejectedReason ?: "El portal rechazó las credenciales proporcionadas.",
         )
+      }
+
+      // Si el portal devolvió una redirección HTML/JS en el mismo host, la seguimos para capturar
+      // la página de sesión activa o parámetros (p. ej. ATTRIBUTE_UUID / online.do / pc_index.jsp).
+      val htmlJsRedirect = effectiveParsed.redirectTargetCandidate
+      if (htmlJsRedirect != null && isSameHost(effectiveUrl, htmlJsRedirect)) {
+        logger.log(
+          "NautaClient",
+          LogSeverity.INFO,
+          "Siguiendo redirección HTML/JS post-auth hacia ${stripQuery(htmlJsRedirect)}.",
+        )
+        runCatching { followGetWithTrace(htmlJsRedirect, 2) }
+          .onSuccess { redirected ->
+            effectiveStatusCode = redirected.finalResponse.status.value
+            effectiveUrl = redirected.finalUrl
+            effectiveBody = runCatching { redirected.finalResponse.bodyAsText() }.getOrDefault("")
+            val redirectedParsed = HtmlPortalParser.parse(effectiveBody, effectiveUrl)
+            allPostHops.addAll(redirected.hops)
+            effectiveParsed = mergeParsedDocuments(effectiveParsed, redirectedParsed)
+          }
+          .onFailure { err ->
+            logger.log(
+              "NautaClient",
+              LogSeverity.WARNING,
+              "No se pudo seguir redirección HTML/JS post-auth (${err.javaClass.simpleName}).",
+            )
+          }
       }
 
       val postCheck = internetChecker.check(internetCheckConfig)
       val connectivity = NautaSessionStateMachine.mapConnectivityOutcome(postCheck)
       val internetVerified = postCheck is InternetCheckResult.InternetAvailable
 
-      val updatedCookies = collectCookieNamesOnly(followed.finalUrl, followed.hops)
+      val preSuccessMergedFields =
+        linkedMapOf<String, CapturedProtocolField>().apply {
+          lastDataSession?.capturedFields?.let { putAll(it) }
+          putAll(effectiveParsed.observedParameters)
+        }
+
+      // Si ya hay Internet 204 pero LoginServlet devolvió formulario sin confirmación ni redirección JS,
+      // consultamos `successpage` observado en el mismo host (p. ej. /nauta_etecsa/OnlineURL/pc_index.jsp).
+      val rawSuccessPage = preSuccessMergedFields["successpage"]?.value?.trim()
+      if (internetVerified &&
+        !effectiveParsed.looksLikeActiveSessionPage &&
+        htmlJsRedirect == null &&
+        !rawSuccessPage.isNullOrEmpty() &&
+        !rawSuccessPage.equals("notFound.jsp", ignoreCase = true)
+      ) {
+        val resolvedSuccessUrl = resolveRelativeUrl(effectiveUrl, rawSuccessPage)
+        if (isSameHost(effectiveUrl, resolvedSuccessUrl) &&
+          !stripQuery(resolvedSuccessUrl).equals(stripQuery(effectiveUrl), ignoreCase = true)
+        ) {
+          logger.log(
+            "NautaClient",
+            LogSeverity.INFO,
+            "Consultando successpage observado en mismo host: ${stripQuery(resolvedSuccessUrl)}.",
+          )
+          runCatching { followGetWithTrace(resolvedSuccessUrl, 2) }
+            .onSuccess { successRes ->
+              val successStatus = successRes.finalResponse.status.value
+              val successBody = runCatching { successRes.finalResponse.bodyAsText() }.getOrDefault("")
+              val successParsed = HtmlPortalParser.parse(successBody, successRes.finalUrl)
+              allPostHops.addAll(successRes.hops)
+              effectiveStatusCode = successStatus
+              effectiveUrl = successRes.finalUrl
+              effectiveParsed = mergeParsedDocuments(effectiveParsed, successParsed)
+              logger.log(
+                "NautaClient",
+                LogSeverity.INFO,
+                "Respuesta successpage HTTP $successStatus en ${stripQuery(successRes.finalUrl)}: ${successParsed.hints.take(4).joinToString(" | ")}${successParsed.sanitizedResponseSnippet?.let { " • texto='$it'" }.orEmpty()}",
+              )
+            }
+            .onFailure { err ->
+              logger.log(
+                "NautaClient",
+                LogSeverity.WARNING,
+                "Fallo consultando successpage (${err.javaClass.simpleName}).",
+              )
+            }
+        }
+      }
+
+      val updatedCookies = collectCookieNamesOnly(effectiveUrl, allPostHops)
       val mergedFields =
         linkedMapOf<String, CapturedProtocolField>().apply {
           lastDataSession?.capturedFields?.let { putAll(it) }
-          putAll(parsed.observedParameters)
+          putAll(effectiveParsed.observedParameters)
         }
       val resolvedQueryCandidate =
-        parsed.queryEndpointCandidate ?: lastDataSession?.queryEndpointCandidate
+        effectiveParsed.queryEndpointCandidate ?: lastDataSession?.queryEndpointCandidate
       val dataSession =
         DataSession(
           portalEntryUrl = lastInspectedEntryUrl ?: config.portalEntryUrl,
@@ -304,30 +414,30 @@ class NautaClient(
       logger.log(
         "NautaClient",
         LogSeverity.INFO,
-        "Post-auth HTTP $statusCode en ${stripQuery(followed.finalUrl)}: cookies=${updatedCookies.joinToString()}, campos=${mergedFields.keys.joinToString()}, candidatoConsulta=${resolvedQueryCandidate?.let(::stripQuery) ?: "ninguno"}.",
+        "Post-auth HTTP $effectiveStatusCode en ${stripQuery(effectiveUrl)}: cookies=${updatedCookies.joinToString()}, campos=${mergedFields.keys.joinToString()}, candidatoConsulta=${resolvedQueryCandidate?.let(::stripQuery) ?: "ninguno"}.",
       )
-      if (parsed.hints.isNotEmpty() || parsed.sanitizedResponseSnippet != null) {
+      if (effectiveParsed.hints.isNotEmpty() || effectiveParsed.sanitizedResponseSnippet != null) {
         logger.log(
           "NautaClient",
           LogSeverity.INFO,
-          "Pistas post-auth: ${parsed.hints.take(4).joinToString(" | ")}${parsed.sanitizedResponseSnippet?.let { " • texto='$it'" }.orEmpty()}",
+          "Pistas post-auth: ${effectiveParsed.hints.take(6).joinToString(" | ")}${effectiveParsed.sanitizedResponseSnippet?.let { " • texto='$it'" }.orEmpty()}",
         )
       }
 
       val portalProbe =
         when {
-          parsed.looksLikeSessionExpiredPage ->
+          effectiveParsed.looksLikeSessionExpiredPage ->
             PortalQueryProbe(
               outcome = PortalQueryOutcome.EXPIRED_CONFIRMED,
               remainingTime = RemainingTimeResult.Unavailable("La respuesta indica sesión expirada."),
               protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
               detail = "Respuesta HTML indica sesión expirada",
             )
-          parsed.looksLikeActiveSessionPage ->
+          effectiveParsed.looksLikeActiveSessionPage ->
             PortalQueryProbe(
               outcome = PortalQueryOutcome.ACTIVE_CONFIRMED,
               remainingTime =
-                parsed.verifiedRemainingSeconds?.let { seconds ->
+                effectiveParsed.verifiedRemainingSeconds?.let { seconds ->
                   RemainingTimeResult.Confirmed(seconds, "HTML post-login del portal")
                 } ?: RemainingTimeResult.Unavailable("El portal no expuso tiempo restante en esta respuesta."),
               protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
@@ -337,7 +447,7 @@ class NautaClient(
             PortalQueryProbe(
               outcome = PortalQueryOutcome.UNAVAILABLE_OR_PENDING,
               remainingTime =
-                parsed.verifiedRemainingSeconds?.let { seconds ->
+                effectiveParsed.verifiedRemainingSeconds?.let { seconds ->
                   RemainingTimeResult.Confirmed(seconds, "HTML post-login del portal")
                 } ?: RemainingTimeResult.Unavailable("El portal no devolvió confirmación explícita de sesión ni tiempo restante."),
               protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
@@ -352,11 +462,11 @@ class NautaClient(
           authInProgressOrCooldown = false,
         )
 
-      if (parsed.looksLikeActiveSessionPage && !internetVerified) {
+      if (effectiveParsed.looksLikeActiveSessionPage && !internetVerified) {
         logger.log(
           "NautaClient",
           LogSeverity.WARNING,
-          "El portal sugiere sesión activa, pero la sonda externa aún no confirma Internet ($statusCode).",
+          "El portal sugiere sesión activa, pero la sonda externa aún no confirma Internet ($effectiveStatusCode).",
         )
         return NautaAuthResult.SessionAlreadyActive(
           verifiedInternet = false,
@@ -377,14 +487,14 @@ class NautaClient(
           postAuthCheck = postCheck,
           sessionInfo = sessionInfo,
           dataSession = dataSession,
-          redirectTarget = stripQuery(followed.finalUrl),
+          redirectTarget = stripQuery(effectiveUrl),
         )
       }
 
       val summary =
-        "HTTP $statusCode recibido, pero las sondas de Internet devolvieron ${postCheck::class.simpleName}. No se declara éxito sin tráfico externo real."
+        "HTTP $effectiveStatusCode recibido, pero las sondas de Internet devolvieron ${postCheck::class.simpleName}. No se declara éxito sin tráfico externo real."
       logger.log("NautaClient", LogSeverity.WARNING, summary)
-      NautaAuthResult.UnexpectedResponse(httpStatus = statusCode, diagnosticSummary = summary)
+      NautaAuthResult.UnexpectedResponse(httpStatus = effectiveStatusCode, diagnosticSummary = summary)
     } catch (e: SSLPeerUnverifiedException) {
       logger.log("NautaClient", LogSeverity.ERROR, "Fallo TLS (certificado no verificado) en auth.")
       NautaAuthResult.TlsError(
@@ -816,6 +926,32 @@ class NautaClient(
 
   private fun resolveRelativeUrl(baseUrl: String, location: String): String {
     return runCatching { URI(baseUrl).resolve(location).toString() }.getOrElse { location }
+  }
+
+  private fun mergeParsedDocuments(
+    base: ParsedPortalDocument,
+    redirected: ParsedPortalDocument,
+  ): ParsedPortalDocument {
+    val mergedParams =
+      linkedMapOf<String, CapturedProtocolField>().apply {
+        putAll(base.observedParameters)
+        putAll(redirected.observedParameters)
+      }
+    return redirected.copy(
+      hints = (base.hints + redirected.hints).distinct(),
+      queryEndpointCandidate = redirected.queryEndpointCandidate ?: base.queryEndpointCandidate,
+      verifiedRemainingSeconds = redirected.verifiedRemainingSeconds ?: base.verifiedRemainingSeconds,
+      observedParameters = mergedParams,
+      scriptAlerts = (base.scriptAlerts + redirected.scriptAlerts).distinct(),
+    )
+  }
+
+  private fun isSameHost(firstUrl: String, secondUrl: String): Boolean {
+    return runCatching {
+      val hostA = URI(firstUrl).host
+      val hostB = URI(secondUrl).host
+      !hostA.isNullOrBlank() && hostA.equals(hostB, ignoreCase = true)
+    }.getOrDefault(false)
   }
 
   private fun stripQuery(url: String): String = url.substringBefore('?')

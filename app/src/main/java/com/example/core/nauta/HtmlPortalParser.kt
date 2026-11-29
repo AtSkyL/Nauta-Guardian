@@ -16,6 +16,8 @@ data class ParsedPortalDocument(
   val queryEndpointCandidate: String?,
   val observedParameters: Map<String, CapturedProtocolField>,
   val sanitizedResponseSnippet: String?,
+  val redirectTargetCandidate: String? = null,
+  val scriptAlerts: List<String> = emptyList(),
 )
 
 object HtmlPortalParser {
@@ -45,6 +47,19 @@ object HtmlPortalParser {
       "wlanacname",
       "wlanuserfirsturl",
     )
+  private val metaRefreshRegex =
+    Regex(
+      """(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*?\burl\s*=\s*([^"'\s>]+)["']""",
+    )
+  private val jsRedirectAssignRegex =
+    Regex(
+      """(?is)(?:window\.location(?:\.href)?|document\.location(?:\.href)?|location\.href)\s*=\s*["']([^"']+)["']|location\.replace\(\s*["']([^"']+)["']\s*\)|window\.open\(\s*["']([^"']+)["']""",
+    )
+  private val jsAlertRegex =
+    Regex("""(?is)\balert\s*\(\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')\s*\)""")
+  private val scriptTagRegex = Regex("""(?is)<script\b[^>]*>(.*?)</script>""")
+  private val scriptUrlPathRegex =
+    Regex("""(?is)["']((?:https?://[^\s"'<>]+)?/[A-Za-z0-9_./?&=%-]{3,})["']""")
   private val scriptAndStyleBlockRegex = Regex("""(?is)<(script|style)\b[^>]*>.*?</\1>""")
   private val htmlTagRegex = Regex("""(?is)<[^>]+>""")
   private val whitespaceRegex = Regex("""\s+""")
@@ -256,6 +271,9 @@ object HtmlPortalParser {
         queryErrorTokenRegex.containsMatchIn(lower)
 
     val sanitizedSnippet = buildSanitizedSnippet(html, observedFields)
+    val scriptAlerts = extractSanitizedAlerts(html, observedFields)
+    val redirectTargetCandidate = extractRedirectTargetCandidate(html, baseUrl)
+    val scriptUrlHints = extractSanitizedScriptUrlHints(html)
 
     if (looksActive) {
       hints.add("Se detectaron indicadores explícitos de sesión activa en la respuesta.")
@@ -265,6 +283,17 @@ object HtmlPortalParser {
     }
     if (looksQueryError) {
       hints.add("El servlet devolvió 'errorop' (operación o parámetros rechazados).")
+    }
+    if (redirectTargetCandidate != null) {
+      val paramNames = extractQueryParams(redirectTargetCandidate).keys
+      val paramSuffix = if (paramNames.isNotEmpty()) " (params=${paramNames.joinToString(",")})" else ""
+      hints.add("Redirección HTML/JS detectada: ${redirectTargetCandidate.substringBefore('?')}$paramSuffix")
+    }
+    if (scriptAlerts.isNotEmpty()) {
+      hints.add("Alerta JS: ${scriptAlerts.joinToString(" | ")}")
+    }
+    if (scriptUrlHints.isNotEmpty()) {
+      hints.add("Rutas en <script>: ${scriptUrlHints.joinToString(", ")}")
     }
     if (queryEndpointCandidate != null) {
       hints.add("Candidato de consulta detectado: ${queryEndpointCandidate.substringBefore('?')}")
@@ -298,7 +327,90 @@ object HtmlPortalParser {
       queryEndpointCandidate = queryEndpointCandidate,
       observedParameters = observedFields,
       sanitizedResponseSnippet = sanitizedSnippet,
+      redirectTargetCandidate = redirectTargetCandidate,
+      scriptAlerts = scriptAlerts,
     )
+  }
+
+  private fun extractRedirectTargetCandidate(html: String, baseUrl: String): String? {
+    val metaUrl = metaRefreshRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+    if (!metaUrl.isNullOrBlank() && isNavigableRedirectTarget(metaUrl)) {
+      return resolveUrl(baseUrl, metaUrl)
+    }
+
+    jsRedirectAssignRegex.findAll(html).forEach { m ->
+      val raw =
+        m.groupValues[1]
+          .ifEmpty { m.groupValues[2] }
+          .ifEmpty { m.groupValues[3] }
+          .trim()
+      if (isNavigableRedirectTarget(raw)) {
+        return resolveUrl(baseUrl, raw)
+      }
+    }
+    return null
+  }
+
+  private fun isNavigableRedirectTarget(candidate: String): Boolean {
+    if (candidate.isBlank() || candidate == "#") return false
+    val lower = candidate.lowercase()
+    if (lower.startsWith("javascript:") || lower.startsWith("mailto:") || lower.startsWith("tel:")) {
+      return false
+    }
+    if (lower.contains("loginservlet") || lower.contains("notfound.jsp")) return false
+    val pathOnly = lower.substringBefore('?')
+    if (pathOnly.endsWith(".css") ||
+      pathOnly.endsWith(".js") ||
+      pathOnly.endsWith(".png") ||
+      pathOnly.endsWith(".jpg") ||
+      pathOnly.endsWith(".ico") ||
+      pathOnly.endsWith(".apk")
+    ) {
+      return false
+    }
+    return true
+  }
+
+  private fun extractSanitizedAlerts(
+    html: String,
+    observedFields: Map<String, CapturedProtocolField>,
+  ): List<String> {
+    val secrets = observedFields.values.filter { it.isSensitive }.map { it.value }
+    return jsAlertRegex.findAll(html)
+      .mapNotNull { match ->
+        val raw = match.groupValues[1].ifEmpty { match.groupValues[2] }.trim()
+        if (raw.isEmpty()) null else LogSanitizer.sanitize(raw.take(120), secrets)
+      }
+      .distinct()
+      .take(4)
+      .toList()
+  }
+
+  private fun extractSanitizedScriptUrlHints(html: String): List<String> {
+    val paths = linkedSetOf<String>()
+    scriptTagRegex.findAll(html).forEach { scriptMatch ->
+      val body = scriptMatch.groupValues[1]
+      scriptUrlPathRegex.findAll(body).forEach { urlMatch ->
+        val raw = urlMatch.groupValues[1].trim()
+        val pathOnly = raw.substringBefore('?')
+        val lowerPath = pathOnly.lowercase()
+        if (!lowerPath.endsWith(".css") &&
+          !lowerPath.endsWith(".js") &&
+          !lowerPath.endsWith(".png") &&
+          !lowerPath.endsWith(".jpg") &&
+          !lowerPath.endsWith(".gif") &&
+          !lowerPath.endsWith(".ico") &&
+          !lowerPath.endsWith(".apk")
+        ) {
+          val paramKeys = extractQueryParams(raw).keys
+          val label =
+            if (paramKeys.isNotEmpty()) "$pathOnly?params=[${paramKeys.joinToString(",")}]"
+            else pathOnly
+          paths.add(label)
+        }
+      }
+    }
+    return paths.take(6).toList()
   }
 
   private fun buildSanitizedSnippet(

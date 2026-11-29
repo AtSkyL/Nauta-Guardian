@@ -506,4 +506,80 @@ class NautaClientTest {
       assertTrue(res.info.remainingTime is RemainingTimeResult.Unavailable)
       assertTrue(res.info.note.contains("errorop"))
     }
+
+  @Test
+  fun `authenticate follows successpage when LoginServlet returns Bienvenido with 204 active and feeds ATTRIBUTE_UUID to EtecsaQueryServlet`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val loginHtmlWithSuccessPage =
+        """
+        <html><head><title>Bienvenido</title></head><body>
+          <form action="https://secure.etecsa.net:8443//LoginServlet" method="POST">
+            <input type="hidden" name="CSRFHW" value="csrf_real_1" />
+            <input type="hidden" name="wlanuserip" value="10.212.95.83" />
+            <input type="hidden" name="successpage" value="/nauta_etecsa/OnlineURL/pc_index.jsp" />
+            <input type="text" name="username" />
+            <input type="password" name="password" />
+          </form>
+        </body></html>
+        """.trimIndent()
+
+      var queryReceivedUuid: String? = null
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" ->
+              respond(
+                content = loginHtmlWithSuccessPage,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=sess_abc; Path=/"),
+              )
+            url.contains("//LoginServlet") ->
+              respond(
+                content =
+                  """
+                  <html><head><title>Bienvenido</title></head><body>
+                    <script>var q = "/EtecsaQueryServlet";</script>
+                    $loginHtmlWithSuccessPage
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/nauta_etecsa/OnlineURL/pc_index.jsp") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <h2>Usuario conectado</h2>
+                    <script>var ATTRIBUTE_UUID = "uuid_from_successpage";</script>
+                    <a href="/EtecsaQueryServlet">Tiempo</a>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/EtecsaQueryServlet") -> {
+              val bodyText = request.body.toString()
+              queryReceivedUuid = bodyText
+              respond("00:45:00", HttpStatusCode.OK)
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      val auth = client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+      assertTrue(auth is NautaAuthResult.Authenticated)
+      val authOk = auth as NautaAuthResult.Authenticated
+      assertEquals("https://secure.etecsa.net:8443/nauta_etecsa/OnlineURL/pc_index.jsp", authOk.redirectTarget)
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, authOk.sessionInfo?.state)
+      assertEquals("uuid_from_successpage", authOk.dataSession?.capturedFields?.get("ATTRIBUTE_UUID")?.value)
+
+      val queryRes = client.querySessionStatus(probeConfig) as SessionQueryResult.StatusEvaluated
+      assertEquals(NautaSessionState.ACTIVE_VERIFIED, queryRes.info.state)
+      assertEquals(2700L, (queryRes.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
+      assertTrue(queryReceivedUuid != null)
+    }
 }

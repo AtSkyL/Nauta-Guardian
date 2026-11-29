@@ -1,0 +1,73 @@
+﻿2026-11-29T05:48:54.7466798Z ##[group]Run actions/checkout@v4
+2026-11-29T05:48:54.7468314Z with:
+2026-11-29T05:48:54.7469226Z   repository: AtSkyL/Nauta-Guardian
+2026-11-29T05:48:54.7479434Z   token: ***
+2026-11-29T05:48:54.7480336Z   ssh-strict: true
+2026-11-29T05:48:54.7481246Z   ssh-user: git
+2026-11-29T05:48:54.7482284Z   persist-credentials: true
+2026-11-29T05:48:54.7483300Z   clean: true
+2026-11-29T05:48:54.7484216Z   sparse-checkout-cone-mode: true
+2026-11-29T05:48:54.7485293Z   fetch-depth: 1
+2026-11-29T05:48:54.7486182Z   fetch-tags: false
+2026-11-29T05:48:54.7487116Z   show-progress: true
+2026-11-29T05:48:54.7488059Z   lfs: false
+2026-11-29T05:48:54.7488980Z   submodules: false
+2026-11-29T05:48:54.7489907Z   set-safe-directory: true
+2026-11-29T05:48:54.7490953Z   allow-unsafe-pr-checkout: false
+2026-11-29T05:48:54.7492417Z ##[endgroup]
+2026-11-29T05:48:55.0127992Z Syncing repository: AtSkyL/Nauta-Guardian
+2026-11-29T05:48:55.0131918Z ##[group]Getting Git version info
+2026-11-29T05:48:55.0134330Z Working directory is '/home/runner/work/Nauta-Guardian/Nauta-Guardian'
+2026-11-29T05:48:55.0137298Z [command]/usr/bin/git version
+2026-11-29T05:48:55.0139027Z git version 2.56.1
+2026-11-29T05:48:55.0150166Z ##[endgroup]
+2026-11-29T05:48:55.0166035Z Temporarily overriding HOME='/home/runner/work/_temp/0844aa51-7546-410b-8ad6-d47551ca1377' before making global git config changes
+2026-11-29T05:48:55.0169495Z Adding repository directory to the temporary git global config as a safe directory
+2026-11-29T05:48:55.0173272Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Nauta-Guardian/Nauta-Guardian
+2026-11-29T05:48:55.0242475Z Deleting the contents of '/home/runner/work/Nauta-Guardian/Nauta-Guardian'
+2026-11-29T05:48:55.0246379Z ##[group]Initializing the repository
+2026-11-29T05:48:55.0252272Z [command]/usr/bin/git init /home/runner/work/Nauta-Guardian/Nauta-Guardian
+2026-11-29T05:48:55.0339717Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-11-29T05:48:55.0343550Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-11-29T05:48:55.0347178Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-11-29T05:48:55.0350125Z hint: call:
+2026-11-29T05:48:55.0351897Z hint:
+2026-11-29T05:48:55.0354068Z hint: 	git config --global init.defaultBranch <name>
+2026-11-29T05:48:55.0356304Z hint:
+2026-11-29T05:48:55.0358467Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-11-29T05:48:55.0361651Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-11-29T05:48:55.0364751Z hint:
+2026-11-29T05:48:55.0366531Z hint: 	git branch -m <name>
+2026-11-29T05:48:55.0368385Z hint:
+2026-11-29T05:48:55.0370587Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-11-29T05:48:55.0374379Z Initialized empty Git repository in /home/runner/work/Nauta-Guardian/Nauta-Guardian/.git/
+2026-11-29T05:48:55.0380306Z [command]/usr/bin/git remote add origin https://github.com/AtSkyL/Nauta-Guardian
+2026-11-29T05:48:55.0427067Z ##[endgroup]
+2026-11-29T05:48:55.0429476Z ##[group]Disabling automatic garbage collection
+2026-11-29T05:48:55.0433646Z [command]/usr/bin/git config --local gc.auto 0
+2026-11-29T05:48:55.0479827Z ##[endgroup]
+2026-11-29T05:48:55.0481485Z ##[group]Setting up auth
+2026-11-29T05:48:55.0487219Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-11-29T05:48:55.0539430Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-11-29T05:48:55.1052887Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-11-29T05:48:55.1099538Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-11-29T05:48:55.1425473Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-11-29T05:48:55.1463279Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-11-29T05:48:55.1756923Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-11-29T05:48:55.1797712Z ##[endgroup]
+2026-11-29T05:48:55.1800139Z ##[group]Fetching the repository
+2026-11-29T05:48:55.1810307Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +0c9c487e9377fde295bc2a5c3076bf5a569ed130:refs/remotes/origin/main
+2026-11-29T05:48:55.4814451Z From https://github.com/AtSkyL/Nauta-Guardian
+2026-11-29T05:48:55.4818287Z  * [new ref]         0c9c487e9377fde295bc2a5c3076bf5a569ed130 -> origin/main
+2026-11-29T05:48:55.4820070Z ##[endgroup]
+2026-11-29T05:48:55.4820711Z ##[group]Determining the checkout info
+2026-11-29T05:48:55.4822646Z ##[endgroup]
+2026-11-29T05:48:55.4828784Z [command]/usr/bin/git sparse-checkout disable
+2026-11-29T05:48:55.4885241Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-11-29T05:48:55.4917764Z ##[group]Checking out the ref
+2026-11-29T05:48:55.4922283Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-11-29T05:48:55.5039961Z Switched to a new branch 'main'
+2026-11-29T05:48:55.5045980Z branch 'main' set up to track 'origin/main'.
+2026-11-29T05:48:55.5051154Z ##[endgroup]
+2026-11-29T05:48:55.5099285Z [command]/usr/bin/git log -1 --format=%H
+2026-11-29T05:48:55.5126077Z 0c9c487e9377fde295bc2a5c3076bf5a569ed130

@@ -73,6 +73,7 @@ El desarrollo de esta Fase 1 se realizó en un entorno de compilación aislado s
 1. **Protocolo en vivo pendiente:** Hasta no ejecutar la inspección desde una red ETECSA activa, los campos exactos del formulario actual y sus posibles tokens dinámicos (`CSRFHW`, `wlanuserip`, etc.) dependen de captura real mediante `inspectPortal()`.
 2. **Restricciones de SSID en segundo plano:** En Android 10+, la lectura del SSID requiere permiso de ubicación concedido y ubicación del sistema activa. Esta Fase 1 no implementa servicio permanente en segundo plano (fuera de alcance).
 3. **Intercepción TLS por portales HTTP:** Si un portal cautivo intercepta HTTPS con un certificado propio no confiable para el dominio de prueba, `InternetChecker` lo clasificará como `CaptivePortalDetected` / `TLS_FAILURE`, pero la entrada al portal debe apuntar al host oficial (`secure.etecsa.net:8443`).
+4. **Resolución DNS post-autenticación (`UnknownHostException` en `secure.etecsa.net`):** En prueba real sobre `nauta_HogarA9C33E`, `secure.etecsa.net` resolvió antes/durante el login, pero tras validar Android la salida a Internet, `EtecsaQueryServlet` falló con `UnknownHostException` (patrón de DNS Privado/externo post-validación). `PortalAwareDns` mitiga este escenario resolviendo sobre el `Network` Wi-Fi y conservando caché efímera en memoria por generación de red Wi-Fi sin relajar TLS.
 
 ### Decisión sobre la consulta de tiempo restante de sesión
 - **Decisión:** `RemainingTimeResult.Unavailable` por defecto; **no se infiere ni estima una duración fija**.

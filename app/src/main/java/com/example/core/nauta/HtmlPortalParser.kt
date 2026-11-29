@@ -1,5 +1,6 @@
 package com.example.core.nauta
 
+import com.example.core.logging.LogSanitizer
 import java.net.URI
 
 data class ParsedPortalDocument(
@@ -9,10 +10,12 @@ data class ParsedPortalDocument(
   val looksLikeActiveSessionPage: Boolean,
   val looksLikeSessionExpiredPage: Boolean,
   val looksLikeLoginRejected: Boolean,
+  val looksLikeQueryError: Boolean,
   val rejectedReason: String?,
   val verifiedRemainingSeconds: Long?,
   val queryEndpointCandidate: String?,
   val observedParameters: Map<String, CapturedProtocolField>,
+  val sanitizedResponseSnippet: String?,
 )
 
 object HtmlPortalParser {
@@ -33,7 +36,19 @@ object HtmlPortalParser {
       """(?is)(?:window\.open|location\.href|location\.replace|action|url)\s*(?:=|\(|:)\s*["']([^"']*(?:online|status|session|query|lefttime|logout)[^"']*)["']""",
     )
   private val trackedScriptParamNames =
-    listOf("ATTRIBUTE_UUID", "CSRFHW", "wlanuserip", "loggerId", "wlanacname", "wlanuserfirsturl")
+    listOf(
+      "ATTRIBUTE_UUID",
+      "attributeUuid",
+      "CSRFHW",
+      "wlanuserip",
+      "loggerId",
+      "wlanacname",
+      "wlanuserfirsturl",
+    )
+  private val scriptAndStyleBlockRegex = Regex("""(?is)<(script|style)\b[^>]*>.*?</\1>""")
+  private val htmlTagRegex = Regex("""(?is)<[^>]+>""")
+  private val whitespaceRegex = Regex("""\s+""")
+  private val queryErrorTokenRegex = Regex("""(?is)\berrorop\b""")
 
   private val sensitiveFieldKeywords =
     listOf("pass", "pwd", "token", "csrf", "secret", "uuid", "session", "cookie", "loggerid")
@@ -236,11 +251,20 @@ object HtmlPortalParser {
         else -> null
       }
 
+    val looksQueryError =
+      html.trim().equals("errorop", ignoreCase = true) ||
+        queryErrorTokenRegex.containsMatchIn(lower)
+
+    val sanitizedSnippet = buildSanitizedSnippet(html, observedFields)
+
     if (looksActive) {
       hints.add("Se detectaron indicadores explícitos de sesión activa en la respuesta.")
     }
     if (looksExpired) {
       hints.add("Se detectaron indicadores explícitos de sesión expirada en la respuesta.")
+    }
+    if (looksQueryError) {
+      hints.add("El servlet devolvió 'errorop' (operación o parámetros rechazados).")
     }
     if (queryEndpointCandidate != null) {
       hints.add("Candidato de consulta detectado: ${queryEndpointCandidate.substringBefore('?')}")
@@ -268,11 +292,25 @@ object HtmlPortalParser {
       looksLikeActiveSessionPage = looksActive,
       looksLikeSessionExpiredPage = looksExpired,
       looksLikeLoginRejected = looksRejected,
+      looksLikeQueryError = looksQueryError,
       rejectedReason = rejectedReason,
       verifiedRemainingSeconds = verifiedRemaining,
       queryEndpointCandidate = queryEndpointCandidate,
       observedParameters = observedFields,
+      sanitizedResponseSnippet = sanitizedSnippet,
     )
+  }
+
+  private fun buildSanitizedSnippet(
+    html: String,
+    observedFields: Map<String, CapturedProtocolField>,
+  ): String? {
+    val secrets = observedFields.values.filter { it.isSensitive }.map { it.value }
+    val withoutScripts = scriptAndStyleBlockRegex.replace(html, " ")
+    val stripped = htmlTagRegex.replace(withoutScripts, " ")
+    val collapsed = whitespaceRegex.replace(stripped, " ").trim()
+    if (collapsed.isEmpty()) return null
+    return LogSanitizer.sanitize(collapsed.take(140), secrets)
   }
 
   private fun isSensitiveFieldName(name: String, type: String): Boolean {

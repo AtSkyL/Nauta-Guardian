@@ -306,6 +306,13 @@ class NautaClient(
         LogSeverity.INFO,
         "Post-auth HTTP $statusCode en ${stripQuery(followed.finalUrl)}: cookies=${updatedCookies.joinToString()}, campos=${mergedFields.keys.joinToString()}, candidatoConsulta=${resolvedQueryCandidate?.let(::stripQuery) ?: "ninguno"}.",
       )
+      if (parsed.hints.isNotEmpty() || parsed.sanitizedResponseSnippet != null) {
+        logger.log(
+          "NautaClient",
+          LogSeverity.INFO,
+          "Pistas post-auth: ${parsed.hints.take(4).joinToString(" | ")}${parsed.sanitizedResponseSnippet?.let { " • texto='$it'" }.orEmpty()}",
+        )
+      }
 
       val portalProbe =
         when {
@@ -625,6 +632,17 @@ class NautaClient(
             detail = "Fallback HTTP $status en $cleanUrl mostró formulario sin confirmar estado; configure o capture endpoint de consulta",
             attemptsMade = attempt,
           )
+        parsed.looksLikeQueryError ->
+          PortalQueryProbe(
+            outcome = PortalQueryOutcome.UNEXPECTED_OR_CONTRADICTORY,
+            remainingTime =
+              RemainingTimeResult.Unavailable(
+                "El servlet en $cleanUrl devolvió 'errorop' (operación o parámetros rechazados por el portal).",
+              ),
+            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+            detail = "HTTP $status en $cleanUrl devolvió 'errorop'",
+            attemptsMade = attempt,
+          )
         status >= 500 || status == 404 || status == 400 ->
           PortalQueryProbe(
             outcome = PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR,
@@ -638,7 +656,8 @@ class NautaClient(
             outcome = PortalQueryOutcome.UNEXPECTED_OR_CONTRADICTORY,
             remainingTime = RemainingTimeResult.Unavailable("Respuesta inesperada HTTP $status en $cleanUrl."),
             protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            detail = "Respuesta ambigua HTTP $status en $cleanUrl (hints=${parsed.hints.take(2).joinToString()})",
+            detail =
+              "Respuesta ambigua HTTP $status en $cleanUrl (hints=${parsed.hints.take(2).joinToString()}, texto=${parsed.sanitizedResponseSnippet ?: "vacío"})",
             attemptsMade = attempt,
           )
       }

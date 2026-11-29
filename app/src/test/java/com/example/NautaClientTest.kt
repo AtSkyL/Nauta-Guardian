@@ -479,4 +479,31 @@ class NautaClientTest {
       assertEquals(NautaSessionState.ACTIVE_VERIFIED, res.info.state)
       assertEquals(3000L, (res.info.remainingTime as RemainingTimeResult.Confirmed).remainingSeconds)
     }
+
+  @Test
+  fun `EtecsaQueryServlet returning errorop yields INCONCLUSIVE and blocks reauth`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url.contains("EtecsaQueryServlet") -> respond("errorop", HttpStatusCode.OK)
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      val res =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        ) as SessionQueryResult.StatusEvaluated
+
+      assertEquals(NautaSessionState.INCONCLUSIVE, res.info.state)
+      assertEquals(AutoReauthDecision.BLOCKED_INCONCLUSIVE, res.info.autoReauthDecision)
+      assertTrue(res.info.remainingTime is RemainingTimeResult.Unavailable)
+      assertTrue(res.info.note.contains("errorop"))
+    }
 }

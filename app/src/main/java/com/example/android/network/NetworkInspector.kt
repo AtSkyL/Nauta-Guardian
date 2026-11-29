@@ -32,8 +32,16 @@ data class NetworkSnapshot(
   val localLinkSummary: String = "Sin enlace activo",
   val hasLocationPermission: Boolean = false,
   val isLocationServiceEnabled: Boolean = false,
+  val isPrivateDnsActive: Boolean = false,
+  val privateDnsServerName: String? = null,
   val lastEvent: String = "Monitor detenido",
   val updatedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+data class WifiNetworkContext(
+  val network: Network?,
+  val generation: Long,
+  val isWifiConnected: Boolean,
 )
 
 class NetworkInspector(
@@ -54,9 +62,19 @@ class NetworkInspector(
   private var targetSsid: String = "WIFI_ETECSA"
   private var registeredCallback: ConnectivityManager.NetworkCallback? = null
   private var activeWifiNetwork: Network? = null
+  @Volatile private var networkGeneration: Long = 0L
   private var latestWifiInfo: WifiInfo? = null
   private var latestCapabilities: NetworkCapabilities? = null
   private var latestLinkProperties: LinkProperties? = null
+
+  fun currentWifiNetworkContext(): WifiNetworkContext {
+    val wifiNet = findCurrentWifiNetwork() ?: activeWifiNetwork
+    return WifiNetworkContext(
+      network = wifiNet,
+      generation = networkGeneration,
+      isWifiConnected = _snapshot.value.isWifiConnected || wifiNet != null,
+    )
+  }
 
   fun setTargetSsid(newTarget: String) {
     targetSsid = newTarget.trim()
@@ -126,6 +144,18 @@ class NetworkInspector(
     val isCaptive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
 
     val linkSummary = formatLinkSummary(isWifi, links)
+    val privateDnsActive =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        links?.isPrivateDnsActive == true
+      } else {
+        false
+      }
+    val privateDnsServer =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && privateDnsActive) {
+        links?.privateDnsServerName
+      } else {
+        null
+      }
 
     _snapshot.update {
       NetworkSnapshot(
@@ -139,6 +169,8 @@ class NetworkInspector(
         localLinkSummary = linkSummary,
         hasLocationPermission = hasPermission,
         isLocationServiceEnabled = locationEnabled,
+        isPrivateDnsActive = privateDnsActive,
+        privateDnsServerName = privateDnsServer,
         lastEvent = eventNote,
         updatedAtEpochMs = System.currentTimeMillis(),
       )
@@ -156,12 +188,18 @@ class NetworkInspector(
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       object : ConnectivityManager.NetworkCallback(flags) {
         override fun onAvailable(network: Network) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           logger.log("NetworkInspector", LogSeverity.INFO, "Red Wi-Fi disponible.")
           refreshSnapshot("Evento: Red Wi-Fi disponible")
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           latestCapabilities = networkCapabilities
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -171,6 +209,9 @@ class NetworkInspector(
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           latestLinkProperties = linkProperties
           refreshSnapshot("Evento: Propiedades de enlace actualizadas")
@@ -178,6 +219,7 @@ class NetworkInspector(
 
         override fun onLost(network: Network) {
           if (activeWifiNetwork == network) {
+            networkGeneration++
             activeWifiNetwork = null
             latestWifiInfo = null
             latestCapabilities = null
@@ -190,12 +232,18 @@ class NetworkInspector(
     } else {
       object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           logger.log("NetworkInspector", LogSeverity.INFO, "Red Wi-Fi disponible.")
           refreshSnapshot("Evento: Red Wi-Fi disponible")
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           latestCapabilities = networkCapabilities
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -205,6 +253,9 @@ class NetworkInspector(
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+          if (activeWifiNetwork != network) {
+            networkGeneration++
+          }
           activeWifiNetwork = network
           latestLinkProperties = linkProperties
           refreshSnapshot("Evento: Propiedades de enlace actualizadas")
@@ -212,6 +263,7 @@ class NetworkInspector(
 
         override fun onLost(network: Network) {
           if (activeWifiNetwork == network) {
+            networkGeneration++
             activeWifiNetwork = null
             latestWifiInfo = null
             latestCapabilities = null

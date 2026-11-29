@@ -249,6 +249,18 @@ fun NetworkMonitorScreen(
         value =
           "Permiso=${if (snap.hasLocationPermission) "OK" else "Denegado"} • Ubicación=${if (snap.isLocationServiceEnabled) "Activa" else "Inactiva"}",
       )
+      TelemetryKeyValueRow(
+        label = "DNS Privado",
+        value =
+          if (snap.isPrivateDnsActive) {
+            "Activo (${snap.privateDnsServerName ?: "Automático"})"
+          } else {
+            "Inactivo"
+          },
+        valueColor =
+          if (snap.isPrivateDnsActive) NautaTheme.diagnostic.warning
+          else MaterialTheme.colorScheme.onSurface,
+      )
     }
 
     // InternetChecker Card

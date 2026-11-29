@@ -109,4 +109,17 @@ class HtmlPortalParserTest {
     assertEquals(FieldOrigin.OBSERVED_CURRENT_PORTAL, parsed.observedParameters["ATTRIBUTE_UUID"]?.origin)
     assertTrue(parsed.looksLikeActiveSessionPage)
   }
+
+  @Test
+  fun `detects errorop servlet rejection and redacts sensitive values in snippet`() {
+    val parsed =
+      HtmlPortalParser.parse(
+        "<html><body>errorop CSRFHW=secret_token_999</body></html>",
+        "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+      )
+    assertTrue(parsed.looksLikeQueryError)
+    assertFalse(parsed.looksLikeActiveSessionPage)
+    assertFalse(parsed.looksLikeSessionExpiredPage)
+    assertFalse(parsed.sanitizedResponseSnippet.orEmpty().contains("secret_token_999"))
+  }
 }

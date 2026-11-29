@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.android.network.NetworkInspector
 import com.example.android.network.NetworkSnapshot
+import com.example.android.network.PortalAwareDns
 import com.example.core.connectivity.InternetCheckResult
 import com.example.core.connectivity.InternetChecker
 import com.example.core.connectivity.InternetCheckerConfig
@@ -17,6 +18,7 @@ import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
 import com.example.core.nauta.NautaClientConfig
 import com.example.core.nauta.PortalInspectionResult
+import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
@@ -55,23 +57,70 @@ data class NautaGuardianUiState(
   val logs: List<SanitizedLogEntry> = emptyList(),
 )
 
-class NautaGuardianViewModel(
+class NautaGuardianViewModel private constructor(
   application: Application,
   private val logger: DiagnosticLogger,
-  engineFactory: () -> HttpClientEngine,
+  private val networkInspector: NetworkInspector,
+  private val internetEngine: HttpClientEngine,
+  private val portalEngine: HttpClientEngine,
 ) : AndroidViewModel(application) {
+
+  constructor(
+    application: Application,
+    logger: DiagnosticLogger,
+    engineFactory: () -> HttpClientEngine,
+  ) : this(
+    application = application,
+    logger = logger,
+    networkInspector = NetworkInspector(application, logger),
+    internetEngine = engineFactory(),
+    portalEngine = engineFactory(),
+  )
 
   @Suppress("unused")
   constructor(application: Application) : this(
     application = application,
     logger = InMemoryDiagnosticLogger(),
-    engineFactory = { OkHttp.create() },
+    useDefaultAndroidEngines = true,
   )
 
-  private val engine: HttpClientEngine = engineFactory()
-  private val networkInspector = NetworkInspector(application, logger)
-  private val internetChecker = InternetChecker(engine, logger)
-  private val nautaClient = NautaClient(engine, internetChecker, logger)
+  private constructor(
+    application: Application,
+    logger: DiagnosticLogger,
+    @Suppress("UNUSED_PARAMETER") useDefaultAndroidEngines: Boolean,
+  ) : this(
+    application = application,
+    logger = logger,
+    networkInspector = NetworkInspector(application, logger),
+    useDefaultAndroidEngines = true,
+  )
+
+  private constructor(
+    application: Application,
+    logger: DiagnosticLogger,
+    networkInspector: NetworkInspector,
+    @Suppress("UNUSED_PARAMETER") useDefaultAndroidEngines: Boolean,
+    @Suppress("UNUSED_PARAMETER") marker: Int = 0,
+  ) : this(
+    application = application,
+    logger = logger,
+    networkInspector = networkInspector,
+    internetEngine = OkHttp.create(),
+    portalEngine =
+      OkHttp.create {
+        config {
+          dns(
+            PortalAwareDns(
+              logger = logger,
+              contextProvider = { networkInspector.currentWifiNetworkContext() },
+            ),
+          )
+        }
+      },
+  )
+
+  private val internetChecker = InternetChecker(internetEngine, logger)
+  private val nautaClient = NautaClient(this.portalEngine, internetChecker, logger)
 
   private val internalState = MutableStateFlow(NautaGuardianUiState())
 
@@ -231,6 +280,9 @@ class NautaGuardianViewModel(
     sb.appendLine("Coincidencia SSID: ${s.networkSnapshot.ssidMatch}")
     sb.appendLine("Enlace local: ${s.networkSnapshot.localLinkSummary}")
     sb.appendLine("Validación sistema: ${s.networkSnapshot.isSystemValidated}")
+    sb.appendLine(
+      "DNS Privado sistema: ${if (s.networkSnapshot.isPrivateDnsActive) "Activo (${s.networkSnapshot.privateDnsServerName ?: "Automático"})" else "Inactivo"}",
+    )
     sb.appendLine("Comprobación Internet: ${s.internetResult?.let { it::class.simpleName } ?: "No ejecutada"}")
     when (val insp = s.portalInspectionResult) {
       is PortalInspectionResult.Success -> {
@@ -259,9 +311,16 @@ class NautaGuardianViewModel(
         sb.appendLine(
           "Consulta sesión: state=${info.state.name}, conectividad=${info.connectivityOutcome.name}, protocolo=${info.protocolVerification.name}, reauth=${info.autoReauthDecision.name}, intentos=${info.queryAttemptsMade}",
         )
+        val remainingSummary =
+          when (val rt = info.remainingTime) {
+            is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"
+            is RemainingTimeResult.Unavailable -> "UNAVAILABLE (${rt.reason})"
+          }
+        sb.appendLine("Tiempo restante: $remainingSummary")
+        sb.appendLine("Nota consulta: ${info.note}")
         q.dataSessionSummary?.let { ds ->
           sb.appendLine(
-            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, campos=${ds.sanitizedFieldSummary()}",
+            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, candidato=${ds.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${ds.sanitizedFieldSummary()}",
           )
         }
       }
@@ -280,6 +339,9 @@ class NautaGuardianViewModel(
     networkInspector.stopMonitoring()
     nautaClient.close()
     internetChecker.close()
-    engine.close()
+    if (portalEngine !== internetEngine) {
+      portalEngine.close()
+    }
+    internetEngine.close()
   }
 }

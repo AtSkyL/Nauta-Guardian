@@ -129,21 +129,21 @@ Se verificó mediante pruebas automatizadas sobre Ktor `3.2.4` (`HttpCookies` + 
 - `HtmlPortalParserTest`: verifica extracción dinámica, origen `OBSERVED_CURRENT_PORTAL`, detección de expiración y ausencia de asunción de `ATTRIBUTE_UUID`.
 - `NautaClientTest`: verifica `INTERNET_AVAILABLE_SESSION_UNVERIFIED` con bloqueo de reautenticación cuando el endpoint de consulta falla y `204` responde bien, recuperación dentro del límite de reintentos, bloqueo de peticiones simultáneas y cooldown anti-duplicados.
 
-### Categoría B — Pruebas de campo obligatorias sobre `WIFI_ETECSA` real
+### Categoría B — Pruebas de campo obligatorias sobre `WIFI_ETECSA` / `nauta_Hogar` real
 
-| # | Escenario obligatorio en campo | Qué debe comprobarse en vivo | Estado actual en este entorno |
+| # | Escenario obligatorio en campo | Qué debe comprobarse en vivo | Estado actual en dispositivo real |
 | :--- | :--- | :--- | :--- |
-| 1 | **Sesión NAUTA activa** | Inspección + login real; campos exactos devueltos (`JSESSIONID`, `CSRFHW`, `wlanuserip`, presencia o ausencia de `ATTRIBUTE_UUID`), supervivencia de cookies en memoria y consulta de tiempo restante real | **Pendiente de ejecución en campo** (sin acceso a `WIFI_ETECSA` desde este contenedor) |
+| 1 | **Sesión NAUTA activa** | Inspección + login real; campos exactos devueltos (`JSESSIONID`, `CSRFHW`, `wlanuserip`, presencia o ausencia de `ATTRIBUTE_UUID`), supervivencia de cookies en memoria y consulta de tiempo restante real | **Parcialmente ejecutado en `nauta_HogarA9C33E`:** `inspectPortal` HTTP 200 (`JSESSIONID`, `Form #1 -> //LoginServlet`, campos `wlanuserip`, `wlanacname`, `wlanmac`, `firsturl`, `ssid`, `usertype`, `gotopage=/nauta_etecsa/LoginURL/pc_login.jsp`, `successpage=/nauta_etecsa/OnlineURL/pc_index.jsp`, `loggerId`, `lang`, `CSRFHW`, sin `ATTRIBUTE_UUID`). Auth HTTP 200 + 204 OK y candidato `EtecsaQueryServlet` detectado. La consulta posterior falló por `UnknownHostException` post-validación; añadido `PortalAwareDns` para validar respuesta del servlet en la siguiente captura. |
 | 2 | **Sesión NAUTA expirada** | Respuesta HTTP y HTML/texto real del portal cuando la cuenta/sesión expira; confirmar transición real a `EXPIRED_VERIFIED` | **Pendiente de ejecución en campo** |
-| 3 | **Portal inaccesible** | Comportamiento real sin acceso a `secure.etecsa.net:8443`; confirmar `INCONCLUSIVE` / `NetworkError` sin bucles infinitos | **Pendiente de ejecución en campo** |
-| 4 | **Internet disponible sin confirmación de sesión** | Conectividad externa `204` activa mientras el endpoint de consulta no responde o sigue sin verificar; confirmar `INTERNET_AVAILABLE_SESSION_UNVERIFIED` y cero reautenticaciones | **Pendiente de ejecución en campo** |
-| 5 | **Recuperación después de un fallo temporal** | Interrupción breve seguida de recuperación de enlace; confirmar reconsulta acotada sin disparos duplicados ni pérdida de estado limpio | **Pendiente de ejecución en campo** |
+| 3 | **Portal inaccesible** | Comportamiento real sin acceso a `secure.etecsa.net:8443`; confirmar `INCONCLUSIVE` / `NetworkError` sin bucles infinitos | **Observado parcialmente** (`ConnectException` / `ConnectTimeoutException` previos manejados limpiamente) |
+| 4 | **Internet disponible sin confirmación de sesión** | Conectividad externa `204` activa mientras el endpoint de consulta no responde o sigue sin verificar; confirmar `INTERNET_AVAILABLE_SESSION_UNVERIFIED` y cero reautenticaciones | **Verificado en campo (`nauta_HogarA9C33E`):** ante `UnknownHostException` en `EtecsaQueryServlet` con sondas `204` válidas, mantuvo `INTERNET_AVAILABLE_SESSION_UNVERIFIED` y `BLOCKED_INTERNET_AVAILABLE_WAIT` sin reautenticar. |
+| 5 | **Recuperación después de un fallo temporal** | Interrupción breve seguida de recuperación de enlace; confirmar reconsulta acotada sin disparos duplicados ni pérdida de estado limpio | **Pendiente de revalidación en campo con `PortalAwareDns`** |
 
 ---
 
-## 8. Limitaciones Pendientes de Verificación
+## 8. Hallazgos en Vivo y Limitaciones Pendientes de Verificación
 
-1. **Formato vigente del portal real en `secure.etecsa.net:8443`:** No existe captura en vivo desde `WIFI_ETECSA` en este entorno; se desconoce si el portal actual usa exactamente `/LoginServlet` / `/EtecsaQueryServlet`, sus parámetros exactos y si devuelve `ATTRIBUTE_UUID` o `loggerId`.
-2. **Consulta real de tiempo restante:** Mientras no se ejecute el escenario 1 en campo, todo endpoint heredado de SuiteTECSA permanece marcado como `PENDING_LIVE_VERIFICATION` y el tiempo restante devuelve `RemainingTimeResult.Unavailable`.
-3. **Ciclo de vida real de `JSESSIONID` en servidor:** Aunque `AcceptAllCookiesStorage` conserva y reenvía cookies correctamente en memoria según RFC 6265, falta validar frente al servidor real de ETECSA su caducidad y requisitos en sesión activa/expirada.
+1. **Hallazgo DNS post-autenticación (`UnknownHostException` en `secure.etecsa.net`):** En `nauta_HogarA9C33E`, `secure.etecsa.net` resolvió correctamente durante la inspección y el login, pero tras validarse el acceso a Internet la consulta a `https://secure.etecsa.net:8443/EtecsaQueryServlet` falló con `UnknownHostException` (comportamiento típico cuando Android activa DNS Privado/externo tras validar la red). Se incorporó `PortalAwareDns` en la capa Android (resolución por `Network` Wi-Fi + caché efímera en memoria por generación de red Wi-Fi) sin relajar la validación TLS ni `HostnameVerifier`.
+2. **Parámetros reales observados en `nauta_HogarA9C33E`:** Se confirmó `JSESSIONID`, `CSRFHW`, `wlanuserip`, `loggerId`, `gotopage`, `successpage=/nauta_etecsa/OnlineURL/pc_index.jsp` y autodetección de `/EtecsaQueryServlet` tras `//LoginServlet`, **sin aparición de `ATTRIBUTE_UUID`** en esa respuesta.
+3. **Consulta real de tiempo restante:** Pendiente de capturar la respuesta HTTP real de `EtecsaQueryServlet` una vez superado el `UnknownHostException` con `PortalAwareDns`; todo endpoint continúa marcado como `PENDING_LIVE_VERIFICATION` hasta validar su respuesta en campo.
 4. **Recuperación manual y Fase 2:** Fuera del alcance actual; no se ha implementado servicio en segundo plano ni flujo automático de recuperación manual ante cambios del portal.

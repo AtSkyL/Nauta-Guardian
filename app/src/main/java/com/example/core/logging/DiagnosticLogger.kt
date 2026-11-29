@@ -29,7 +29,7 @@ object LogSanitizer {
   private val sensitiveKeyValueRegex =
     Regex(
       pattern =
-        """(?i)\b(password|passwd|pass|pwd|cookie|set-cookie|authorization|token|csrf|csrfhw|wlanuserip|attribute_uuid|sessionid|jsessionid)\s*[:=]\s*([^\s;,&]+)""",
+        """(?i)\b(password|passwd|pass|pwd|cookie|set-cookie|authorization|token|csrf|csrfhw|wlanuserip|attribute_uuid|loggerid|sessionid|jsessionid)\s*[:=]\s*([^\s;,&]+)""",
     )
   private val bearerRegex = Regex("""(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*""")
 

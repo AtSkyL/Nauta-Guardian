@@ -60,36 +60,37 @@ fun DiagnosticReportScreen(
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
     TelemetrySectionCard(
-      title = "Criterios de Aceptación Fase 1",
-      subtitle = "Estado de verificación reproducible y bloqueos documentados",
+      title = "Diagnóstico y Garantías",
+      subtitle = "Estado de seguridad, política de reintentos y exportación sanitizada",
       icon = Icons.Outlined.Checklist,
     ) {
       TelemetryKeyValueRow(
-        label = "Comparación SSID",
-        value = "Normaliza comillas y rechaza <unknown ssid> u otras redes",
+        label = "Bloqueo por SSID",
+        value = "Nunca autentica si el SSID no coincide exactamente con '${uiState.coordinatorState.settings.targetSsid}'",
       )
       TelemetryKeyValueRow(
-        label = "Comprobación Internet",
-        value = "3 sondas 204 configurables; HTTP 200 nunca se asume válido",
+        label = "Cifrado de credenciales",
+        value = uiState.coordinatorState.credentialStatus.storageMechanism,
       )
       TelemetryKeyValueRow(
         label = "Validación TLS",
         value = "Estricta por defecto (sin TrustAll ni HostnameVerifier permisivo)",
       )
       TelemetryKeyValueRow(
+        label = "Tolerancia y backoff",
+        value = "Backoff exponencial acotado (15s–300s), mínimo 20s entre intentos y tolerancia a fallos puntuales",
+      )
+      TelemetryKeyValueRow(
         label = "Seguridad de logs",
-        value = "Contraseñas, cookies y tokens redactados automáticamente",
+        value = "Usuario, contraseña, cookies y tokens redactados automáticamente",
       )
-      TelemetryKeyValueRow(
-        label = "Flujo real ETECSA",
-        value = "Pendiente de captura en vivo desde red Wi-Fi NAUTA",
-        valueColor = NautaTheme.diagnostic.warning,
-      )
-      TelemetryKeyValueRow(
-        label = "Tiempo restante",
-        value = "Sin estimación fija; pendiente de verificar endpoint real",
-        valueColor = NautaTheme.diagnostic.warning,
-      )
+      uiState.coordinatorState.recoverableErrorReason?.let { err ->
+        TelemetryKeyValueRow(
+          label = "Último error activo",
+          value = err,
+          valueColor = NautaTheme.diagnostic.error,
+        )
+      }
 
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -123,8 +124,8 @@ fun DiagnosticReportScreen(
     }
 
     TelemetrySectionCard(
-      title = "Bitácora Sanitizada",
-      subtitle = "${uiState.logs.size} evento(s) registrados en sesión",
+      title = "Eventos Recientes y Errores",
+      subtitle = "${uiState.logs.size} evento(s) sanitizados (sin secretos)",
       icon = Icons.Outlined.Terminal,
     ) {
       if (uiState.logs.isEmpty()) {

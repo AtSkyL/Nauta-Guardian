@@ -1,8 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,11 +20,13 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assessment
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Http
-import androidx.compose.material.icons.filled.WifiFind
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Http
-import androidx.compose.material.icons.outlined.WifiFind
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -42,11 +46,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ui.Fase1Tab
+import com.example.ui.GuardianTab
 import com.example.ui.NautaGuardianViewModel
+import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DiagnosticReportScreen
-import com.example.ui.screens.NetworkMonitorScreen
 import com.example.ui.screens.PortalTestScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.NautaGuardianTheme
 
 class MainActivity : ComponentActivity() {
@@ -68,23 +73,44 @@ fun NautaGuardianApp(
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-  val permissionLauncher =
+  val locationPermissionLauncher =
     rememberLauncherForActivityResult(
       contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
       val granted =
         grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
           grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-      viewModel.onPermissionResult(granted)
+      viewModel.onLocationPermissionResult(granted)
+    }
+
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+      viewModel.onNotificationPermissionResult(granted)
     }
 
   val requestLocationPermissions = {
-    permissionLauncher.launch(
+    locationPermissionLauncher.launch(
       arrayOf(
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.ACCESS_COARSE_LOCATION,
       ),
     )
+  }
+
+  val requestNotificationPermission = {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    } else {
+      viewModel.onNotificationPermissionResult(true)
+    }
+  }
+
+  if (uiState.activeTab != GuardianTab.PANEL) {
+    BackHandler {
+      viewModel.selectTab(GuardianTab.PANEL)
+    }
   }
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -113,7 +139,7 @@ fun NautaGuardianApp(
           NavigationBar(
             containerColor = MaterialTheme.colorScheme.surface,
           ) {
-            Fase1Tab.entries.forEach { tab ->
+            GuardianTab.entries.forEach { tab ->
               val selected = uiState.activeTab == tab
               NavigationBarItem(
                 selected = selected,
@@ -139,7 +165,7 @@ fun NautaGuardianApp(
           NavigationRail(
             containerColor = MaterialTheme.colorScheme.surface,
           ) {
-            Fase1Tab.entries.forEach { tab ->
+            GuardianTab.entries.forEach { tab ->
               val selected = uiState.activeTab == tab
               NavigationRailItem(
                 selected = selected,
@@ -163,19 +189,37 @@ fun NautaGuardianApp(
         ) {
           val contentModifier = Modifier.fillMaxWidth().widthIn(max = 720.dp)
           when (uiState.activeTab) {
-            Fase1Tab.MONITOR ->
-              NetworkMonitorScreen(
+            GuardianTab.PANEL ->
+              DashboardScreen(
                 uiState = uiState,
-                onTargetSsidChanged = viewModel::updateTargetSsid,
-                onRefreshNetwork = viewModel::refreshNetworkState,
+                onStartAutomation = viewModel::startAutomation,
+                onPauseAutomation = viewModel::pauseAutomation,
+                onStopAutomation = viewModel::stopAutomation,
+                onCheckNow = viewModel::checkConnectivityNow,
+                onReconnectNow = viewModel::reconnectNow,
                 onRequestLocationPermission = requestLocationPermissions,
-                onCustomEndpointChanged = viewModel::updateCustomEndpointInput,
-                onAddEndpoint = viewModel::addProbeEndpoint,
-                onResetEndpoints = viewModel::resetProbeEndpoints,
-                onRunInternetCheck = viewModel::runInternetCheck,
+                onOpenSettings = { viewModel.selectTab(GuardianTab.SETTINGS) },
                 modifier = contentModifier,
               )
-            Fase1Tab.PORTAL ->
+            GuardianTab.SETTINGS ->
+              SettingsScreen(
+                uiState = uiState,
+                onTargetSsidDraftChanged = viewModel::updateTargetSsidDraft,
+                onSaveTargetSsid = viewModel::saveTargetSsid,
+                onUsernameDraftChanged = viewModel::updateSettingsUsernameDraft,
+                onPasswordDraftChanged = viewModel::updateSettingsPasswordDraft,
+                onUnlockCredentialEditing = viewModel::unlockCredentialEditing,
+                onCancelCredentialEditing = viewModel::cancelCredentialEditing,
+                onSaveCredentials = viewModel::saveEncryptedCredentials,
+                onDeleteCredentials = viewModel::deleteEncryptedCredentials,
+                onAutoReconnectChanged = viewModel::setAutoReconnectEnabled,
+                onCheckIntervalChanged = viewModel::setCheckIntervalSeconds,
+                onNotificationsEnabledChanged = viewModel::setNotificationsEnabled,
+                onRequestLocationPermission = requestLocationPermissions,
+                onRequestNotificationPermission = requestNotificationPermission,
+                modifier = contentModifier,
+              )
+            GuardianTab.PORTAL ->
               PortalTestScreen(
                 uiState = uiState,
                 onPortalUrlChanged = viewModel::updatePortalUrl,
@@ -189,7 +233,7 @@ fun NautaGuardianApp(
                 onQuerySession = viewModel::querySessionStatus,
                 modifier = contentModifier,
               )
-            Fase1Tab.REPORT ->
+            GuardianTab.DIAGNOSTICS ->
               DiagnosticReportScreen(
                 uiState = uiState,
                 onClearLogs = viewModel::clearLogs,
@@ -203,16 +247,18 @@ fun NautaGuardianApp(
   }
 }
 
-private fun tabLabel(tab: Fase1Tab): String =
+private fun tabLabel(tab: GuardianTab): String =
   when (tab) {
-    Fase1Tab.MONITOR -> "Monitor"
-    Fase1Tab.PORTAL -> "Portal"
-    Fase1Tab.REPORT -> "Informe"
+    GuardianTab.PANEL -> "Panel"
+    GuardianTab.SETTINGS -> "Config"
+    GuardianTab.PORTAL -> "Portal"
+    GuardianTab.DIAGNOSTICS -> "Diagnóstico"
   }
 
-private fun tabIcon(tab: Fase1Tab, selected: Boolean) =
+private fun tabIcon(tab: GuardianTab, selected: Boolean) =
   when (tab) {
-    Fase1Tab.MONITOR -> if (selected) Icons.Filled.WifiFind else Icons.Outlined.WifiFind
-    Fase1Tab.PORTAL -> if (selected) Icons.Filled.Http else Icons.Outlined.Http
-    Fase1Tab.REPORT -> if (selected) Icons.Filled.Assessment else Icons.Outlined.Assessment
+    GuardianTab.PANEL -> if (selected) Icons.Filled.Dashboard else Icons.Outlined.Dashboard
+    GuardianTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+    GuardianTab.PORTAL -> if (selected) Icons.Filled.Http else Icons.Outlined.Http
+    GuardianTab.DIAGNOSTICS -> if (selected) Icons.Filled.Assessment else Icons.Outlined.Assessment
   }

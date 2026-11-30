@@ -8,9 +8,14 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.android.network.NetworkInspector
+import com.example.android.storage.DataStoreSettingsStore
 import com.example.core.logging.InMemoryDiagnosticLogger
+import com.example.core.storage.GuardianSettings
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,16 +46,43 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `main screen navigates across Fase 1 tabs`() {
+  fun `main screen navigates across Phase 2 tabs`() {
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithTag("target_ssid_input").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("dashboard_connection_state").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("automation_primary_button").performScrollTo().assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("nav_tab_settings").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("settings_ssid_input").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("auto_reconnect_switch").performScrollTo().assertIsDisplayed()
 
     composeTestRule.onNodeWithTag("nav_tab_portal").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("inspect_portal_button").performScrollTo().assertIsDisplayed()
 
-    composeTestRule.onNodeWithTag("nav_tab_report").performClick()
+    composeTestRule.onNodeWithTag("nav_tab_diagnostics").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("copy_report_button").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun `datastore settings store persists and clamps monitoring interval`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val store = DataStoreSettingsStore(context)
+    store.updateTargetSsid("nauta_HogarA9C33E")
+    store.updateAutoReconnect(false)
+    store.updateCheckIntervalSeconds(5) // below minimum 30s
+
+    val loaded = store.settings.first()
+    assertEquals("nauta_HogarA9C33E", loaded.targetSsid)
+    assertFalse(loaded.autoReconnectEnabled)
+    assertEquals(GuardianSettings.MIN_CHECK_INTERVAL_SECONDS, loaded.checkIntervalSeconds)
+
+    store.updateCheckIntervalSeconds(999) // above maximum 300s
+    assertEquals(
+      GuardianSettings.MAX_CHECK_INTERVAL_SECONDS,
+      store.settings.first().checkIntervalSeconds,
+    )
+    assertTrue(store.settings.first().notificationsEnabled)
   }
 }

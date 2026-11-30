@@ -1,6 +1,6 @@
 {
   "name": "Nauta Guardian",
-  "description": "Fase 1 - Prueba técnica de detección Wi-Fi, verificación real de conectividad y cliente HTTP experimental para el portal cautivo ETECSA NAUTA.",
+  "description": "Aplicación Android para supervisión de red Wi-Fi NAUTA, almacenamiento cifrado con Android Keystore, máquina de estados de reconexión controlada y diagnóstico sanitizado.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

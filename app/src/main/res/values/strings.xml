@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">Nauta Guardian</string>
+    <string name="notification_channel_monitor_name">Monitorización NAUTA</string>
+    <string name="notification_channel_monitor_desc">Estado en curso de la supervisión de red Wi-Fi NAUTA mientras está activa.</string>
+    <string name="notification_channel_alerts_name">Alertas de sesión</string>
+    <string name="notification_channel_alerts_desc">Avisos cuando la sesión se conecta, expira o requiere atención manual.</string>
 </resources>

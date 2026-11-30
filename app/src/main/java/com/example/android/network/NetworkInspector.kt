@@ -47,7 +47,7 @@ data class WifiNetworkContext(
 class NetworkInspector(
   context: Context,
   private val logger: DiagnosticLogger,
-) {
+) : WifiMonitor {
   private val appContext = context.applicationContext
   private val connectivityManager =
     appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -57,7 +57,7 @@ class NetworkInspector(
     appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
   private val _snapshot = MutableStateFlow(NetworkSnapshot())
-  val snapshot: StateFlow<NetworkSnapshot> = _snapshot.asStateFlow()
+  override val snapshot: StateFlow<NetworkSnapshot> = _snapshot.asStateFlow()
 
   private var targetSsid: String = "WIFI_ETECSA"
   private var registeredCallback: ConnectivityManager.NetworkCallback? = null
@@ -67,7 +67,7 @@ class NetworkInspector(
   private var latestCapabilities: NetworkCapabilities? = null
   private var latestLinkProperties: LinkProperties? = null
 
-  fun currentWifiNetworkContext(): WifiNetworkContext {
+  override fun currentWifiNetworkContext(): WifiNetworkContext {
     val wifiNet = findCurrentWifiNetwork() ?: activeWifiNetwork
     return WifiNetworkContext(
       network = wifiNet,
@@ -76,12 +76,12 @@ class NetworkInspector(
     )
   }
 
-  fun setTargetSsid(newTarget: String) {
+  override fun setTargetSsid(newTarget: String) {
     targetSsid = newTarget.trim()
     refreshSnapshot(eventNote = "SSID objetivo actualizado a '${targetSsid.ifEmpty { "(vacío)" }}'")
   }
 
-  fun startMonitoring() {
+  override fun startMonitoring() {
     if (registeredCallback != null) {
       refreshSnapshot(eventNote = "Monitor Wi-Fi ya activo")
       return
@@ -103,14 +103,14 @@ class NetworkInspector(
     refreshSnapshot(eventNote = "Monitorización Wi-Fi iniciada")
   }
 
-  fun stopMonitoring() {
+  override fun stopMonitoring() {
     val callback = registeredCallback ?: return
     runCatching { connectivityManager.unregisterNetworkCallback(callback) }
     registeredCallback = null
     logger.log("NetworkInspector", LogSeverity.INFO, "Monitorización Wi-Fi detenida.")
   }
 
-  fun refreshSnapshot(eventNote: String = "Estado actualizado manualmente") {
+  override fun refreshSnapshot(eventNote: String) {
     val hasPermission = checkLocationPermission()
     val locationEnabled = checkLocationServiceEnabled()
     val wifiNetwork = findCurrentWifiNetwork() ?: activeWifiNetwork

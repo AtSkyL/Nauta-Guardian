@@ -1,0 +1,101 @@
+package com.example.android.service
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.content.ContextCompat
+import com.example.NautaGuardianApplication
+import com.example.core.coordinator.AutomationStatus
+import com.example.core.logging.LogSeverity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+/**
+ * Servicio en primer plano (`dataSync`) que acompaña la automatización mientras está activa.
+ * Respeta las restricciones del sistema operativo Android (incluyendo `onTimeout` en Android 15+)
+ * y no afirma ejecución indefinida en segundo plano.
+ */
+class GuardianMonitorService : Service() {
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    val app = application as? NautaGuardianApplication ?: return
+    val container = app.container
+    val notification =
+      container.notifier.buildOngoingMonitorNotification(container.coordinator.state.value)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+      )
+    } else {
+      startForeground(
+        com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
+        notification,
+      )
+    }
+
+    serviceScope.launch {
+      container.coordinator.state.collectLatest { coordState ->
+        if (coordState.automationStatus == AutomationStatus.STOPPED) {
+          stopSelf()
+        } else {
+          container.notifier.updateOngoingMonitorNotification(coordState)
+        }
+      }
+    }
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_STOP) {
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    return START_NOT_STICKY
+  }
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    val app = application as? NautaGuardianApplication
+    app?.container?.logger?.log(
+      "MonitorService",
+      LogSeverity.WARNING,
+      "El sistema Android detuvo el servicio en primer plano por cuota/límite de tiempo (fgsType=$fgsType).",
+    )
+    app?.container?.coordinator?.pauseAutomation()
+    stopSelf()
+    super.onTimeout(startId, fgsType)
+  }
+
+  override fun onDestroy() {
+    serviceScope.cancel()
+    super.onDestroy()
+  }
+
+  companion object {
+    private const val ACTION_STOP = "com.example.action.STOP_MONITOR_SERVICE"
+
+    fun start(context: Context): Boolean {
+      return runCatching {
+        val intent = Intent(context, GuardianMonitorService::class.java)
+        ContextCompat.startForegroundService(context, intent)
+      }.isSuccess
+    }
+
+    fun stop(context: Context) {
+      runCatching {
+        context.stopService(Intent(context, GuardianMonitorService::class.java))
+      }
+    }
+  }
+}

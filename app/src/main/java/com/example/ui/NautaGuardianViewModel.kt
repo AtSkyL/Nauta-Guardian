@@ -1,43 +1,50 @@
 package com.example.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.android.network.NetworkInspector
+import com.example.NautaGuardianAppContainer
+import com.example.NautaGuardianApplication
 import com.example.android.network.NetworkSnapshot
-import com.example.android.network.PortalAwareDns
+import com.example.android.notifications.GuardianNotifier
+import com.example.android.service.GuardianMonitorService
 import com.example.core.connectivity.InternetCheckResult
-import com.example.core.connectivity.InternetChecker
 import com.example.core.connectivity.InternetCheckerConfig
 import com.example.core.connectivity.ProbeEndpoint
+import com.example.core.coordinator.AutomationStatus
+import com.example.core.coordinator.ConnectionCoordinator
+import com.example.core.coordinator.CoordinatorState
+import com.example.core.coordinator.GuardianConnectionState
 import com.example.core.logging.DiagnosticLogger
-import com.example.core.logging.InMemoryDiagnosticLogger
 import com.example.core.logging.LogSeverity
 import com.example.core.logging.SanitizedLogEntry
 import com.example.core.nauta.DataSession
 import com.example.core.nauta.NautaAuthResult
-import com.example.core.nauta.NautaClient
 import com.example.core.nauta.NautaClientConfig
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
-import io.ktor.client.engine.HttpClientEngine
-import io.ktor.client.engine.okhttp.OkHttp
-import java.util.concurrent.TimeUnit
-import okhttp3.ConnectionPool
+import com.example.core.nauta.SessionTracker
+import com.example.core.security.CredentialSaveResult
+import com.example.core.storage.GuardianSettings
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-enum class Fase1Tab {
-  MONITOR,
+enum class GuardianTab {
+  PANEL,
+  SETTINGS,
   PORTAL,
-  REPORT,
+  DIAGNOSTICS,
 }
 
 data class LastValidSessionSnapshot(
@@ -49,8 +56,19 @@ data class LastValidSessionSnapshot(
 )
 
 data class NautaGuardianUiState(
-  val activeTab: Fase1Tab = Fase1Tab.MONITOR,
-  val targetSsidInput: String = "WIFI_ETECSA",
+  val activeTab: GuardianTab = GuardianTab.PANEL,
+  val coordinatorState: CoordinatorState = CoordinatorState(),
+  val elapsedSecondsLive: Long? = null,
+  val retryCountdownSeconds: Long? = null,
+  val hasNotificationPermission: Boolean = true,
+  val targetSsidDraft: String = GuardianSettings.DEFAULT_TARGET_SSID,
+  val settingsUsernameDraft: String = "",
+  val settingsPasswordDraft: String = "",
+  val credentialsEditingUnlocked: Boolean = false,
+  val settingsFeedbackMessage: String? = null,
+  val settingsFeedbackIsError: Boolean = false,
+  val isSavingCredentials: Boolean = false,
+  val targetSsidInput: String = GuardianSettings.DEFAULT_TARGET_SSID,
   val networkSnapshot: NetworkSnapshot = NetworkSnapshot(),
   val customEndpointInput: String = "",
   val probeEndpoints: List<ProbeEndpoint> = InternetCheckerConfig.defaultEndpoints(),
@@ -70,77 +88,53 @@ data class NautaGuardianUiState(
   val logs: List<SanitizedLogEntry> = emptyList(),
 )
 
-class NautaGuardianViewModel private constructor(
+class NautaGuardianViewModel(
   application: Application,
-  private val logger: DiagnosticLogger,
-  private val networkInspector: NetworkInspector,
-  private val internetEngine: HttpClientEngine,
-  private val portalEngine: HttpClientEngine,
 ) : AndroidViewModel(application) {
 
-  constructor(
-    application: Application,
-    logger: DiagnosticLogger,
-    engineFactory: () -> HttpClientEngine,
-  ) : this(
-    application = application,
-    logger = logger,
-    networkInspector = NetworkInspector(application, logger),
-    internetEngine = engineFactory(),
-    portalEngine = engineFactory(),
-  )
+  private val isOwnedContainer = application !is NautaGuardianApplication
+  private val container: NautaGuardianAppContainer =
+    (application as? NautaGuardianApplication)?.container
+      ?: NautaGuardianAppContainer(application)
 
-  @Suppress("unused")
-  constructor(application: Application) : this(
-    application = application,
-    logger = InMemoryDiagnosticLogger(),
-    useDefaultAndroidEngines = true,
-  )
+  private val logger: DiagnosticLogger = container.logger
+  private val coordinator: ConnectionCoordinator = container.coordinator
+  private val settingsStore = container.settingsStore
+  private val credentialStore = container.credentialStore
+  private val networkInspector = container.networkInspector
+  private val internetChecker = container.internetChecker
+  private val nautaClient = container.nautaClient
+  private val notifier: GuardianNotifier = container.notifier
 
-  private constructor(
-    application: Application,
-    logger: DiagnosticLogger,
-    @Suppress("UNUSED_PARAMETER") useDefaultAndroidEngines: Boolean,
-  ) : this(
-    application = application,
-    logger = logger,
-    networkInspector = NetworkInspector(application, logger),
-    useDefaultAndroidEngines = true,
-  )
-
-  private constructor(
-    application: Application,
-    logger: DiagnosticLogger,
-    networkInspector: NetworkInspector,
-    @Suppress("UNUSED_PARAMETER") useDefaultAndroidEngines: Boolean,
-    @Suppress("UNUSED_PARAMETER") marker: Int = 0,
-  ) : this(
-    application = application,
-    logger = logger,
-    networkInspector = networkInspector,
-    internetEngine = OkHttp.create(),
-    portalEngine =
-      OkHttp.create {
-        config {
-          connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
-          dns(
-            PortalAwareDns(
-              logger = logger,
-              contextProvider = { networkInspector.currentWifiNetworkContext() },
-            ),
-          )
-        }
-      },
-  )
-
-  private val internetChecker = InternetChecker(internetEngine, logger)
-  private val nautaClient = NautaClient(this.portalEngine, internetChecker, logger)
-
-  private val internalState = MutableStateFlow(NautaGuardianUiState())
+  private val internalState =
+    MutableStateFlow(
+      NautaGuardianUiState(
+        hasNotificationPermission = notifier.hasNotificationPermission(),
+        credentialsEditingUnlocked = !credentialStore.status.value.hasStoredCredentials,
+      ),
+    )
 
   val uiState: StateFlow<NautaGuardianUiState> =
-    combine(internalState, networkInspector.snapshot, logger.entries) { state, netSnap, logs ->
-      state.copy(networkSnapshot = netSnap, logs = logs)
+    combine(
+      internalState,
+      coordinator.state,
+      networkInspector.snapshot,
+      logger.entries,
+    ) { state, coordState, netSnap, logs ->
+      val nowMono = SystemClock.elapsedRealtime()
+      val elapsedLive = coordState.sessionSnapshot.computeElapsedSeconds(nowMono)
+      val retrySec =
+        coordState.nextRetryAtMonotonicMs?.let { target ->
+          ((target - nowMono + 999L) / 1_000L).coerceAtLeast(0L)
+        }
+      state.copy(
+        coordinatorState = coordState,
+        networkSnapshot = netSnap,
+        targetSsidInput = coordState.settings.targetSsid,
+        elapsedSecondsLive = elapsedLive,
+        retryCountdownSeconds = retrySec,
+        logs = logs,
+      )
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000L),
@@ -148,37 +142,256 @@ class NautaGuardianViewModel private constructor(
     )
 
   init {
-    networkInspector.startMonitoring()
-    logger.log(
-      "Fase1",
-      LogSeverity.INFO,
-      "Prueba técnica iniciada. TLS validado estrictamente; credenciales sin almacenamiento persistente.",
-    )
+    viewModelScope.launch {
+      var initializedSsidDraft = false
+      coordinator.state.collectLatest { coord ->
+        if (!initializedSsidDraft) {
+          initializedSsidDraft = true
+          internalState.update {
+            it.copy(
+              targetSsidDraft = coord.settings.targetSsid,
+              portalUrlInput = coord.settings.portalEntryUrl,
+              credentialsEditingUnlocked = !coord.credentialStatus.hasStoredCredentials,
+            )
+          }
+        }
+      }
+    }
+
+    viewModelScope.launch {
+      while (isActive) {
+        val currentCoord = coordinator.state.value
+        val needsTick =
+          currentCoord.sessionSnapshot.authenticatedSinceMonotonicMs != null ||
+            currentCoord.nextRetryAtMonotonicMs != null
+        if (needsTick) {
+          val nowMono = SystemClock.elapsedRealtime()
+          internalState.update { state ->
+            state.copy(
+              elapsedSecondsLive = currentCoord.sessionSnapshot.computeElapsedSeconds(nowMono),
+              retryCountdownSeconds =
+                currentCoord.nextRetryAtMonotonicMs?.let { target ->
+                  ((target - nowMono + 999L) / 1_000L).coerceAtLeast(0L)
+                },
+            )
+          }
+        }
+        delay(1_000L)
+      }
+    }
   }
 
-  fun selectTab(tab: Fase1Tab) {
+  fun selectTab(tab: GuardianTab) {
     internalState.update { it.copy(activeTab = tab) }
   }
 
-  fun updateTargetSsid(value: String) {
-    internalState.update { it.copy(targetSsidInput = value) }
-    networkInspector.setTargetSsid(value)
+  fun startAutomation() {
+    coordinator.startAutomation()
+    val fgsStarted = GuardianMonitorService.start(getApplication())
+    if (!fgsStarted) {
+      logger.log(
+        "MonitorService",
+        LogSeverity.WARNING,
+        "No se pudo iniciar el servicio en primer plano; la supervisión continúa mientras la app permanezca abierta.",
+      )
+    }
   }
 
-  fun refreshNetworkState() {
-    networkInspector.refreshSnapshot("Verificación manual de estado de red")
+  fun pauseAutomation() {
+    coordinator.pauseAutomation()
   }
 
-  fun onPermissionResult(granted: Boolean) {
+  fun stopAutomation() {
+    coordinator.stopAutomation()
+    GuardianMonitorService.stop(getApplication())
+  }
+
+  fun checkConnectivityNow() {
+    coordinator.checkNow()
+  }
+
+  fun reconnectNow() {
+    coordinator.reconnectNow()
+  }
+
+  fun updateTargetSsidDraft(value: String) {
+    internalState.update { it.copy(targetSsidDraft = value, settingsFeedbackMessage = null) }
+  }
+
+  fun saveTargetSsid() {
+    val clean = internalState.value.targetSsidDraft.trim()
+    if (clean.isEmpty()) {
+      internalState.update {
+        it.copy(
+          settingsFeedbackMessage = "El SSID objetivo no puede estar vacío.",
+          settingsFeedbackIsError = true,
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      settingsStore.updateTargetSsid(clean)
+      internalState.update {
+        it.copy(
+          targetSsidDraft = clean,
+          settingsFeedbackMessage = "SSID objetivo guardado: '$clean'.",
+          settingsFeedbackIsError = false,
+        )
+      }
+      logger.log("SettingsStore", LogSeverity.INFO, "SSID objetivo actualizado a '$clean'.")
+    }
+  }
+
+  fun updateSettingsUsernameDraft(value: String) {
+    internalState.update { it.copy(settingsUsernameDraft = value, settingsFeedbackMessage = null) }
+  }
+
+  fun updateSettingsPasswordDraft(value: String) {
+    internalState.update { it.copy(settingsPasswordDraft = value, settingsFeedbackMessage = null) }
+  }
+
+  fun unlockCredentialEditing() {
+    internalState.update {
+      it.copy(
+        credentialsEditingUnlocked = true,
+        settingsUsernameDraft = "",
+        settingsPasswordDraft = "",
+        settingsFeedbackMessage = null,
+      )
+    }
+  }
+
+  fun cancelCredentialEditing() {
+    val hasCreds = coordinator.state.value.credentialStatus.hasStoredCredentials
+    internalState.update {
+      it.copy(
+        credentialsEditingUnlocked = !hasCreds,
+        settingsUsernameDraft = "",
+        settingsPasswordDraft = "",
+      )
+    }
+  }
+
+  fun saveEncryptedCredentials() {
+    val current = internalState.value
+    if (current.isSavingCredentials) return
+    internalState.update { it.copy(isSavingCredentials = true, settingsFeedbackMessage = null) }
+    viewModelScope.launch {
+      when (
+        val res =
+          credentialStore.save(
+            username = current.settingsUsernameDraft,
+            password = current.settingsPasswordDraft,
+          )
+      ) {
+        is CredentialSaveResult.Saved -> {
+          internalState.update {
+            it.copy(
+              isSavingCredentials = false,
+              settingsUsernameDraft = "",
+              settingsPasswordDraft = "",
+              credentialsEditingUnlocked = false,
+              settingsFeedbackMessage = "Credenciales cifradas guardadas con Android Keystore.",
+              settingsFeedbackIsError = false,
+            )
+          }
+        }
+        is CredentialSaveResult.ValidationError -> {
+          internalState.update {
+            it.copy(
+              isSavingCredentials = false,
+              settingsFeedbackMessage = res.reason,
+              settingsFeedbackIsError = true,
+            )
+          }
+        }
+        is CredentialSaveResult.StorageError -> {
+          internalState.update {
+            it.copy(
+              isSavingCredentials = false,
+              settingsFeedbackMessage = res.reason,
+              settingsFeedbackIsError = true,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  fun deleteEncryptedCredentials() {
+    viewModelScope.launch {
+      credentialStore.clear()
+      internalState.update {
+        it.copy(
+          settingsUsernameDraft = "",
+          settingsPasswordDraft = "",
+          credentialsEditingUnlocked = true,
+          settingsFeedbackMessage = "Credenciales eliminadas del dispositivo.",
+          settingsFeedbackIsError = false,
+        )
+      }
+    }
+  }
+
+  fun setAutoReconnectEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      settingsStore.updateAutoReconnect(enabled)
+      logger.log(
+        "SettingsStore",
+        LogSeverity.INFO,
+        "Reconexión automática ${if (enabled) "activada" else "desactivada"}.",
+      )
+    }
+  }
+
+  fun setCheckIntervalSeconds(seconds: Int) {
+    val clamped = GuardianSettings.clampInterval(seconds)
+    viewModelScope.launch {
+      settingsStore.updateCheckIntervalSeconds(clamped)
+      logger.log("SettingsStore", LogSeverity.INFO, "Intervalo de comprobación fijado en ${clamped}s.")
+    }
+  }
+
+  fun setNotificationsEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      settingsStore.updateNotificationsEnabled(enabled)
+      internalState.update {
+        it.copy(hasNotificationPermission = notifier.hasNotificationPermission())
+      }
+      logger.log(
+        "SettingsStore",
+        LogSeverity.INFO,
+        "Notificaciones ${if (enabled) "activadas" else "desactivadas"}.",
+      )
+    }
+  }
+
+  fun onLocationPermissionResult(granted: Boolean) {
     logger.log(
       "Permisos",
       if (granted) LogSeverity.SUCCESS else LogSeverity.WARNING,
-      if (granted) "Permiso de ubicación concedido para lectura de SSID."
-      else "Permiso de ubicación denegado; el SSID puede aparecer como <unknown ssid>.",
+      if (granted) "Permiso de ubicación concedido para verificación de SSID."
+      else "Permiso de ubicación denegado; no se podrá verificar el SSID actual.",
     )
     networkInspector.refreshSnapshot(
       if (granted) "Permiso de ubicación concedido" else "Permiso de ubicación denegado",
     )
+  }
+
+  fun onNotificationPermissionResult(granted: Boolean) {
+    internalState.update { it.copy(hasNotificationPermission = granted) }
+    logger.log(
+      "Permisos",
+      if (granted) LogSeverity.SUCCESS else LogSeverity.WARNING,
+      if (granted) "Permiso de notificaciones concedido."
+      else "Permiso de notificaciones denegado; no se mostrarán alertas en barra de estado.",
+    )
+  }
+
+  // --- Phase 1 manual inspection & portal diagnostics preserved ---
+
+  fun refreshNetworkState() {
+    networkInspector.refreshSnapshot("Verificación manual de estado de red")
   }
 
   fun updateCustomEndpointInput(value: String) {
@@ -222,6 +435,9 @@ class NautaGuardianViewModel private constructor(
 
   fun updatePortalUrl(value: String) {
     internalState.update { it.copy(portalUrlInput = value) }
+    viewModelScope.launch {
+      settingsStore.updatePortalEntryUrl(value)
+    }
   }
 
   fun inspectPortal() {
@@ -254,7 +470,7 @@ class NautaGuardianViewModel private constructor(
 
   fun clearCredentials() {
     internalState.update { it.copy(usernameInput = "", passwordInput = "") }
-    logger.log("NautaClient", LogSeverity.INFO, "Credenciales temporales limpiadas de memoria.")
+    logger.log("NautaClient", LogSeverity.INFO, "Credenciales temporales de prueba limpiadas.")
   }
 
   fun runAuthenticationTest() {
@@ -355,86 +571,33 @@ class NautaGuardianViewModel private constructor(
 
   fun buildSanitizedReportText(): String {
     val s = uiState.value
+    val coord = s.coordinatorState
     val sb = StringBuilder()
-    sb.appendLine("=== NAUTA GUARDIAN — INFORME FASE 1 (SANITIZADO) ===")
-    sb.appendLine("Wi-Fi conectada: ${s.networkSnapshot.isWifiConnected}")
-    sb.appendLine("SSID objetivo: ${s.networkSnapshot.targetSsid}")
+    sb.appendLine("=== NAUTA GUARDIAN — INFORME FASE 2 (SANITIZADO) ===")
+    sb.appendLine("Estado coordinador: ${coord.connectionState.name} (automatización=${coord.automationStatus.name})")
+    sb.appendLine("SSID objetivo: ${coord.settings.targetSsid}")
     sb.appendLine("SSID actual: ${s.networkSnapshot.ssidState}")
     sb.appendLine("Coincidencia SSID: ${s.networkSnapshot.ssidMatch}")
+    sb.appendLine("Reconexión automática: ${coord.settings.autoReconnectEnabled} • Intervalo: ${coord.settings.checkIntervalSeconds}s")
+    sb.appendLine("Credenciales almacenadas: ${coord.credentialStatus.hasStoredCredentials} (${coord.credentialStatus.storageMechanism})")
+    sb.appendLine(
+      "Tiempo transcurrido: ${s.elapsedSecondsLive?.let { SessionTracker.formatDuration(it) } ?: "Sin sesión activa"}",
+    )
+    sb.appendLine(
+      "Tiempo restante: ${
+        when (val rt = coord.sessionSnapshot.remainingTime) {
+          is RemainingTimeResult.Confirmed -> "${SessionTracker.formatDuration(rt.remainingSeconds)} (${rt.portalSource})"
+          is RemainingTimeResult.Unavailable -> "No disponible"
+        }
+      }",
+    )
     sb.appendLine("Enlace local: ${s.networkSnapshot.localLinkSummary}")
     sb.appendLine("Validación sistema: ${s.networkSnapshot.isSystemValidated}")
     sb.appendLine(
       "DNS Privado sistema: ${if (s.networkSnapshot.isPrivateDnsActive) "Activo (${s.networkSnapshot.privateDnsServerName ?: "Automático"})" else "Inactivo"}",
     )
-    sb.appendLine("Comprobación Internet: ${s.internetResult?.let { it::class.simpleName } ?: "No ejecutada"}")
-    when (val insp = s.portalInspectionResult) {
-      is PortalInspectionResult.Success -> {
-        val r = insp.report
-        sb.appendLine("Origen descubrimiento: ${r.discoveryMode.name}")
-        r.captiveDiscoveryNote?.let { note -> sb.appendLine("Nota descubrimiento: $note") }
-        sb.appendLine("Inspección portal: HTTP ${r.finalHttpStatus} -> ${r.finalUrlWithoutQuery}")
-        sb.appendLine("Estado protocolo: ${r.verificationStatus}")
-        sb.appendLine("TLS: ${r.tlsObservation.summary}")
-        sb.appendLine("Cookies (solo nombres): ${r.cookieNamesOnly.joinToString()}")
-        sb.appendLine("Formularios detectados: ${r.forms.size}")
-        r.forms.forEachIndexed { idx, f ->
-          sb.appendLine(
-            "  Form #$idx: method=${f.method}, action=${f.actionUrl}, userField=${f.usernameFieldCandidate}, passField=${f.passwordFieldCandidate}, fields=${f.fields.map { "${it.name}:${it.type}" }}",
-          )
-        }
-      }
-      is PortalInspectionResult.NetworkError ->
-        sb.appendLine("Inspección portal: Error red (${insp.causeType}): ${insp.message}")
-      is PortalInspectionResult.TlsError ->
-        sb.appendLine("Inspección portal: Error TLS: ${insp.reason}")
-      null -> sb.appendLine("Inspección portal: Pendiente")
-    }
-    sb.appendLine("Resultado Auth HTTP: ${s.authResult?.let { it::class.simpleName } ?: "No ejecutado"}")
-    if (s.authResult is NautaAuthResult.Authenticated) {
-      val authOk = s.authResult
-      val hasUuid = authOk.dataSession?.capturedFields?.containsKey("ATTRIBUTE_UUID") == true
-      sb.appendLine(
-        "ATTRIBUTE_UUID observado: ${if (hasUuid) "Sí (OBSERVED_CURRENT_PORTAL)" else "No observado"}",
-      )
-      sb.appendLine("Redirección final post-auth: ${authOk.redirectTarget ?: "N/A"}")
-      if (authOk.postAuthHints.isNotEmpty()) {
-        sb.appendLine("Pistas post-auth: ${authOk.postAuthHints.joinToString(" | ")}")
-      }
-      if (authOk.postAuthAlerts.isNotEmpty()) {
-        sb.appendLine("Alertas JS post-auth: ${authOk.postAuthAlerts.joinToString(" | ")}")
-      }
-    }
-    when (val q = s.sessionQueryResult) {
-      is SessionQueryResult.StatusEvaluated -> {
-        val info = q.info
-        sb.appendLine(
-          "Consulta sesión: state=${info.state.name}, conectividad=${info.connectivityOutcome.name}, protocolo=${info.protocolVerification.name}, reauth=${info.autoReauthDecision.name}, intentos=${info.queryAttemptsMade}",
-        )
-        if (info.sentQueryParamNames.isNotEmpty()) {
-          sb.appendLine("Parámetros consulta (nombres): ${info.sentQueryParamNames.joinToString(", ")}")
-        }
-        val remainingSummary =
-          when (val rt = info.remainingTime) {
-            is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"
-            is RemainingTimeResult.Unavailable -> "UNAVAILABLE (${rt.reason})"
-          }
-        sb.appendLine("Tiempo restante: $remainingSummary")
-        sb.appendLine("Nota consulta: ${info.note}")
-        q.dataSessionSummary?.let { ds ->
-          sb.appendLine(
-            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, candidato=${ds.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${ds.sanitizedFieldSummary()}",
-          )
-        }
-      }
-      is SessionQueryResult.TlsError -> {
-        sb.appendLine("Consulta sesión: Error TLS (${q.reason})")
-        q.preservedDataSession?.let { ds ->
-          sb.appendLine(
-            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, candidato=${ds.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${ds.sanitizedFieldSummary()}",
-          )
-        }
-      }
-      null -> sb.appendLine("Consulta sesión: No ejecutada")
+    coord.recoverableErrorReason?.let { err ->
+      sb.appendLine("Error recuperable actual: $err")
     }
     s.lastValidSessionSnapshot?.let { snap ->
       val snapTime =
@@ -443,11 +606,11 @@ class NautaGuardianViewModel private constructor(
           is RemainingTimeResult.Unavailable -> "UNAVAILABLE (${rt.reason})"
         }
       sb.appendLine(
-        "Último snapshot válido conservado (${snap.sourceLabel}): state=${snap.state.name}, tiempo=$snapTime, cookies=${snap.dataSession.observedCookieNames.joinToString()}, candidato=${snap.dataSession.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${snap.dataSession.sanitizedFieldSummary()}",
+        "Último snapshot válido (${snap.sourceLabel}): state=${snap.state.name}, tiempo=$snapTime, cookies=${snap.dataSession.observedCookieNames.joinToString()}, campos=${snap.dataSession.sanitizedFieldSummary()}",
       )
     }
     sb.appendLine("--- Bitácora reciente ---")
-    s.logs.takeLast(30).forEach { entry ->
+    s.logs.takeLast(35).forEach { entry ->
       sb.appendLine("[${entry.formattedTime}] [${entry.severity}] ${entry.tag}: ${entry.message}")
     }
     return sb.toString()
@@ -455,12 +618,10 @@ class NautaGuardianViewModel private constructor(
 
   override fun onCleared() {
     super.onCleared()
-    networkInspector.stopMonitoring()
-    nautaClient.close()
-    internetChecker.close()
-    if (portalEngine !== internetEngine) {
-      portalEngine.close()
+    if (isOwnedContainer) {
+      networkInspector.stopMonitoring()
+      nautaClient.close()
+      internetChecker.close()
     }
-    internetEngine.close()
   }
 }

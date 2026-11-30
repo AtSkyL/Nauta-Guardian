@@ -59,16 +59,19 @@ class NetworkInspector(
   private val _snapshot = MutableStateFlow(NetworkSnapshot())
   override val snapshot: StateFlow<NetworkSnapshot> = _snapshot.asStateFlow()
 
-  private var targetSsid: String = "WIFI_ETECSA"
-  private var registeredCallback: ConnectivityManager.NetworkCallback? = null
-  private var activeWifiNetwork: Network? = null
+  private val stateLock = Any()
+  @Volatile private var targetSsid: String = "WIFI_ETECSA"
+  @Volatile private var registeredCallback: ConnectivityManager.NetworkCallback? = null
+  @Volatile private var activeWifiNetwork: Network? = null
   @Volatile private var networkGeneration: Long = 0L
-  private var latestWifiInfo: WifiInfo? = null
-  private var latestCapabilities: NetworkCapabilities? = null
-  private var latestLinkProperties: LinkProperties? = null
+  @Volatile private var latestWifiInfo: WifiInfo? = null
+  @Volatile private var latestCapabilities: NetworkCapabilities? = null
+  @Volatile private var latestLinkProperties: LinkProperties? = null
+  @Volatile private var lastLocationReadyForSsid: Boolean? = null
+  @Volatile private var reRegisteredWhileReady: Boolean = false
 
   override fun currentWifiNetworkContext(): WifiNetworkContext {
-    val wifiNet = findCurrentWifiNetwork() ?: activeWifiNetwork
+    val wifiNet = findCurrentWifiNetwork()
     return WifiNetworkContext(
       network = wifiNet,
       generation = networkGeneration,
@@ -82,54 +85,93 @@ class NetworkInspector(
   }
 
   override fun startMonitoring() {
-    if (registeredCallback != null) {
+    val alreadyRegistered = synchronized(stateLock) { registeredCallback != null }
+    if (alreadyRegistered) {
       refreshSnapshot(eventNote = "Monitor Wi-Fi ya activo")
       return
     }
+    registerWifiCallbackLocked()
+    refreshSnapshot(eventNote = "Monitorización Wi-Fi iniciada")
+  }
+
+  override fun stopMonitoring() {
+    val callback =
+      synchronized(stateLock) {
+        val existing = registeredCallback
+        registeredCallback = null
+        existing
+      } ?: return
+    runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+    logger.log("NetworkInspector", LogSeverity.INFO, "Monitorización Wi-Fi detenida.")
+  }
+
+  private fun registerWifiCallbackLocked() {
     val request =
       NetworkRequest.Builder()
         .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
         .build()
 
     val callback = createNetworkCallback()
-    registeredCallback = callback
+    synchronized(stateLock) {
+      registeredCallback?.let { old ->
+        runCatching { connectivityManager.unregisterNetworkCallback(old) }
+      }
+      registeredCallback = callback
+    }
     runCatching {
       connectivityManager.registerNetworkCallback(request, callback)
       logger.log("NetworkInspector", LogSeverity.INFO, "Callback de red Wi-Fi registrado (API ${Build.VERSION.SDK_INT}).")
     }.onFailure { err ->
-      registeredCallback = null
+      synchronized(stateLock) {
+        if (registeredCallback === callback) {
+          registeredCallback = null
+        }
+      }
       logger.log("NetworkInspector", LogSeverity.ERROR, "Error registrando callback Wi-Fi: ${err.javaClass.simpleName}")
     }
-    refreshSnapshot(eventNote = "Monitorización Wi-Fi iniciada")
-  }
-
-  override fun stopMonitoring() {
-    val callback = registeredCallback ?: return
-    runCatching { connectivityManager.unregisterNetworkCallback(callback) }
-    registeredCallback = null
-    logger.log("NetworkInspector", LogSeverity.INFO, "Monitorización Wi-Fi detenida.")
   }
 
   override fun refreshSnapshot(eventNote: String) {
     val hasPermission = checkLocationPermission()
     val locationEnabled = checkLocationServiceEnabled()
-    val wifiNetwork = findCurrentWifiNetwork() ?: activeWifiNetwork
+    val wifiNetwork = findCurrentWifiNetwork()
 
-    val caps =
+    val (callbackNet, callbackWifiInfo, callbackCaps, callbackLinks) =
+      synchronized(stateLock) {
+        Quad(activeWifiNetwork, latestWifiInfo, latestCapabilities, latestLinkProperties)
+      }
+
+    val sameNetworkAsCallback = wifiNetwork != null && wifiNetwork == callbackNet
+    val systemCaps =
       if (wifiNetwork != null) {
-        connectivityManager.getNetworkCapabilities(wifiNetwork) ?: latestCapabilities
+        runCatching { connectivityManager.getNetworkCapabilities(wifiNetwork) }.getOrNull()
       } else {
         null
       }
+    val caps = systemCaps ?: if (sameNetworkAsCallback) callbackCaps else null
     val links =
       if (wifiNetwork != null) {
-        connectivityManager.getLinkProperties(wifiNetwork) ?: latestLinkProperties
+        runCatching { connectivityManager.getLinkProperties(wifiNetwork) }.getOrNull()
+          ?: if (sameNetworkAsCallback) callbackLinks else null
       } else {
         null
       }
 
-    val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    val rawSsid = extractRawSsid(caps, hasPermission)
+    val isWifi =
+      caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+        (sameNetworkAsCallback && callbackCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
+
+    val rawSsid =
+      if (isWifi) {
+        extractRawSsid(
+          systemCaps = systemCaps,
+          callbackCaps = if (sameNetworkAsCallback) callbackCaps else null,
+          callbackWifiInfo = if (sameNetworkAsCallback) callbackWifiInfo else null,
+          hasPermission = hasPermission,
+        )
+      } else {
+        null
+      }
     val ssidState =
       SsidUtils.resolveState(
         rawSsid = rawSsid,
@@ -175,6 +217,26 @@ class NetworkInspector(
         updatedAtEpochMs = System.currentTimeMillis(),
       )
     }
+
+    val locationReadyNow = hasPermission && locationEnabled
+    val becameLocationReady = lastLocationReadyForSsid == false && locationReadyNow
+    lastLocationReadyForSsid = locationReadyNow
+    if (!locationReadyNow) {
+      reRegisteredWhileReady = false
+    } else if (
+      registeredCallback != null &&
+        isWifi &&
+        ssidState is SsidState.Unknown &&
+        (becameLocationReady || !reRegisteredWhileReady)
+    ) {
+      reRegisteredWhileReady = true
+      logger.log(
+        "NetworkInspector",
+        LogSeverity.INFO,
+        "Ubicación lista para SSID; re-registrando callback Wi-Fi para obtener WifiInfo completo.",
+      )
+      registerWifiCallbackLocked()
+    }
   }
 
   private fun createNetworkCallback(): ConnectivityManager.NetworkCallback {
@@ -185,125 +247,142 @@ class NetworkInspector(
         0
       }
 
+    val onNetworkAvailable: (Network) -> Unit = { network ->
+      synchronized(stateLock) {
+        if (activeWifiNetwork != network) {
+          networkGeneration++
+          activeWifiNetwork = network
+          latestWifiInfo = null
+          latestCapabilities = null
+          latestLinkProperties = null
+          reRegisteredWhileReady = false
+        }
+      }
+      logger.log("NetworkInspector", LogSeverity.INFO, "Red Wi-Fi disponible.")
+      refreshSnapshot("Evento: Red Wi-Fi disponible")
+    }
+
+    val onNetworkCapsChanged: (Network, NetworkCapabilities) -> Unit = { network, networkCapabilities ->
+      synchronized(stateLock) {
+        if (activeWifiNetwork != network) {
+          networkGeneration++
+          activeWifiNetwork = network
+          latestWifiInfo = null
+          latestLinkProperties = null
+          reRegisteredWhileReady = false
+        }
+        latestCapabilities = networkCapabilities
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          val incomingWifiInfo = networkCapabilities.transportInfo as? WifiInfo
+          if (incomingWifiInfo != null) {
+            val normalizedIncoming = SsidUtils.normalize(incomingWifiInfo.ssid)
+            if (normalizedIncoming != null || latestWifiInfo == null) {
+              latestWifiInfo = incomingWifiInfo
+            }
+          }
+        }
+      }
+      refreshSnapshot("Evento: Capacidades Wi-Fi actualizadas")
+    }
+
+    val onNetworkLinksChanged: (Network, LinkProperties) -> Unit = { network, linkProperties ->
+      synchronized(stateLock) {
+        if (activeWifiNetwork != network) {
+          networkGeneration++
+          activeWifiNetwork = network
+          latestWifiInfo = null
+          latestCapabilities = null
+          reRegisteredWhileReady = false
+        }
+        latestLinkProperties = linkProperties
+      }
+      refreshSnapshot("Evento: Propiedades de enlace actualizadas")
+    }
+
+    val onNetworkLost: (Network) -> Unit = { network ->
+      synchronized(stateLock) {
+        if (activeWifiNetwork == network) {
+          networkGeneration++
+          activeWifiNetwork = null
+          latestWifiInfo = null
+          latestCapabilities = null
+          latestLinkProperties = null
+          reRegisteredWhileReady = false
+        }
+      }
+      logger.log("NetworkInspector", LogSeverity.WARNING, "Conexión Wi-Fi perdida (onLost).")
+      refreshSnapshot("Evento: Desconexión Wi-Fi (onLost)")
+    }
+
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       object : ConnectivityManager.NetworkCallback(flags) {
-        override fun onAvailable(network: Network) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          logger.log("NetworkInspector", LogSeverity.INFO, "Red Wi-Fi disponible.")
-          refreshSnapshot("Evento: Red Wi-Fi disponible")
-        }
-
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          latestCapabilities = networkCapabilities
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            latestWifiInfo = networkCapabilities.transportInfo as? WifiInfo
-          }
-          refreshSnapshot("Evento: Capacidades Wi-Fi actualizadas")
-        }
-
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          latestLinkProperties = linkProperties
-          refreshSnapshot("Evento: Propiedades de enlace actualizadas")
-        }
-
-        override fun onLost(network: Network) {
-          if (activeWifiNetwork == network) {
-            networkGeneration++
-            activeWifiNetwork = null
-            latestWifiInfo = null
-            latestCapabilities = null
-            latestLinkProperties = null
-          }
-          logger.log("NetworkInspector", LogSeverity.WARNING, "Conexión Wi-Fi perdida (onLost).")
-          refreshSnapshot("Evento: Desconexión Wi-Fi (onLost)")
-        }
+        override fun onAvailable(network: Network) = onNetworkAvailable(network)
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+          onNetworkCapsChanged(network, networkCapabilities)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+          onNetworkLinksChanged(network, linkProperties)
+        override fun onLost(network: Network) = onNetworkLost(network)
       }
     } else {
       object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          logger.log("NetworkInspector", LogSeverity.INFO, "Red Wi-Fi disponible.")
-          refreshSnapshot("Evento: Red Wi-Fi disponible")
-        }
-
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          latestCapabilities = networkCapabilities
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            latestWifiInfo = networkCapabilities.transportInfo as? WifiInfo
-          }
-          refreshSnapshot("Evento: Capacidades Wi-Fi actualizadas")
-        }
-
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-          if (activeWifiNetwork != network) {
-            networkGeneration++
-          }
-          activeWifiNetwork = network
-          latestLinkProperties = linkProperties
-          refreshSnapshot("Evento: Propiedades de enlace actualizadas")
-        }
-
-        override fun onLost(network: Network) {
-          if (activeWifiNetwork == network) {
-            networkGeneration++
-            activeWifiNetwork = null
-            latestWifiInfo = null
-            latestCapabilities = null
-            latestLinkProperties = null
-          }
-          logger.log("NetworkInspector", LogSeverity.WARNING, "Conexión Wi-Fi perdida (onLost).")
-          refreshSnapshot("Evento: Desconexión Wi-Fi (onLost)")
-        }
+        override fun onAvailable(network: Network) = onNetworkAvailable(network)
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+          onNetworkCapsChanged(network, networkCapabilities)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+          onNetworkLinksChanged(network, linkProperties)
+        override fun onLost(network: Network) = onNetworkLost(network)
       }
     }
   }
 
+  @Suppress("DEPRECATION")
   private fun findCurrentWifiNetwork(): Network? {
     val active = connectivityManager.activeNetwork
     if (active != null) {
-      val caps = connectivityManager.getNetworkCapabilities(active)
+      val caps = runCatching { connectivityManager.getNetworkCapabilities(active) }.getOrNull()
       if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
         return active
       }
     }
-    return null
+    val callbackNet = synchronized(stateLock) { activeWifiNetwork }
+    if (callbackNet != null) {
+      val caps =
+        runCatching { connectivityManager.getNetworkCapabilities(callbackNet) }.getOrNull()
+          ?: synchronized(stateLock) { latestCapabilities }
+      if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+        return callbackNet
+      }
+    }
+    val allNets = runCatching { connectivityManager.allNetworks }.getOrNull().orEmpty()
+    return allNets.firstOrNull { net ->
+      runCatching {
+        connectivityManager.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+      }.getOrDefault(false)
+    }
   }
 
   @SuppressLint("MissingPermission")
   @Suppress("DEPRECATION")
-  private fun extractRawSsid(caps: NetworkCapabilities?, hasPermission: Boolean): String? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      val infoFromCaps = (caps?.transportInfo as? WifiInfo) ?: latestWifiInfo
-      if (infoFromCaps != null) {
-        val ssid = infoFromCaps.ssid
-        if (!ssid.isNullOrBlank() && !ssid.equals("<unknown ssid>", ignoreCase = true)) {
-          return ssid
-        }
+  private fun extractRawSsid(
+    systemCaps: NetworkCapabilities?,
+    callbackCaps: NetworkCapabilities?,
+    callbackWifiInfo: WifiInfo?,
+    hasPermission: Boolean,
+  ): String? {
+    val candidates = buildList {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        add(callbackWifiInfo?.ssid)
+        add((callbackCaps?.transportInfo as? WifiInfo)?.ssid)
+        add((systemCaps?.transportInfo as? WifiInfo)?.ssid)
+      }
+      if (hasPermission || Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
+        add(runCatching { wifiManager?.connectionInfo?.ssid }.getOrNull())
       }
     }
-    if (hasPermission || Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
-      return runCatching { wifiManager?.connectionInfo?.ssid }.getOrNull()
-    }
-    return null
+    return selectFirstValidRawSsid(candidates)
   }
+
+  private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
   private fun checkLocationPermission(): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
@@ -340,6 +419,9 @@ class NetworkInspector(
   }
 
   companion object {
+    fun selectFirstValidRawSsid(candidates: List<String?>): String? =
+      candidates.firstOrNull { SsidUtils.normalize(it) != null }
+
     fun permissionDocumentationSummary(): String =
       "Android 8.1+ (API 27+) exige ubicación para leer SSID; Android 10+ (API 29+) exige ACCESS_FINE_LOCATION y servicios de ubicación activos; Android 12+ (API 31+) usa NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) con transportInfo."
   }

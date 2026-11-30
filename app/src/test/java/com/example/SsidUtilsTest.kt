@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.android.network.NetworkInspector
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.android.network.SsidUtils
@@ -51,5 +52,14 @@ class SsidUtilsTest {
       )
     assertTrue(state is SsidState.Unknown)
     assertEquals(SsidMatchResult.UNKNOWN_CURRENT_SSID, SsidUtils.compare(state, "WIFI_ETECSA"))
+  }
+
+  @Test
+  fun `selectFirstValidRawSsid ignores redacted unknown ssid and uses valid callback candidate`() {
+    val selected =
+      NetworkInspector.selectFirstValidRawSsid(
+        listOf(null, "<unknown ssid>", "\"WIFI_ETECSA\"", "\"OTHER\""),
+      )
+    assertEquals("\"WIFI_ETECSA\"", selected)
   }
 }

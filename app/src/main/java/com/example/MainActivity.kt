@@ -1,8 +1,11 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,11 +42,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.GuardianTab
@@ -72,14 +80,33 @@ fun NautaGuardianApp(
   viewModel: NautaGuardianViewModel = viewModel(),
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshNetworkState()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
 
   val locationPermissionLauncher =
     rememberLauncherForActivityResult(
       contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
+      val fineGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
+      val coarseGranted = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
       val granted =
-        grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-          grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          fineGranted
+        } else {
+          fineGranted || coarseGranted
+        }
       viewModel.onLocationPermissionResult(granted)
     }
 
@@ -97,6 +124,27 @@ fun NautaGuardianApp(
         Manifest.permission.ACCESS_COARSE_LOCATION,
       ),
     )
+  }
+
+  val openLocationSettings = {
+    runCatching {
+      context.startActivity(
+        Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }
+    Unit
+  }
+
+  val openAppPermissionSettings = {
+    runCatching {
+      context.startActivity(
+        Intent(
+          Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+          Uri.fromParts("package", context.packageName, null),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }
+    Unit
   }
 
   val requestNotificationPermission = {
@@ -198,6 +246,8 @@ fun NautaGuardianApp(
                 onCheckNow = viewModel::checkConnectivityNow,
                 onReconnectNow = viewModel::reconnectNow,
                 onRequestLocationPermission = requestLocationPermissions,
+                onOpenLocationSettings = openLocationSettings,
+                onOpenAppSettings = openAppPermissionSettings,
                 onOpenSettings = { viewModel.selectTab(GuardianTab.SETTINGS) },
                 modifier = contentModifier,
               )

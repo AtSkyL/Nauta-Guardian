@@ -264,9 +264,17 @@ class ConnectionCoordinatorTest {
         ssidMatch = SsidMatchResult.UNKNOWN_CURRENT_SSID,
       ),
     )
+    testScheduler.runCurrent()
     advanceUntilIdle()
     coordinator.evaluateOnce(allowAutoAuth = true)
     assertEquals(GuardianConnectionState.WRONG_SSID, coordinator.state.value.connectionState)
+    assertEquals(0, gateway.authCallCount)
+
+    // Once SSID is resolved and matches (even with automation STOPPED), WRONG_SSID must clear without auto-auth
+    wifi.emit(matchingWifiSnapshot("WIFI_ETECSA"))
+    testScheduler.runCurrent()
+    advanceUntilIdle()
+    assertEquals(GuardianConnectionState.CAPTIVE_PORTAL_DETECTED, coordinator.state.value.connectionState)
     assertEquals(0, gateway.authCallCount)
   }
 

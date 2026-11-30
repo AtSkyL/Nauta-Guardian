@@ -269,11 +269,30 @@ class ConnectionCoordinator(
       return
     }
 
+    val prevConnState = _state.value.connectionState
     val becameEligible =
       prevConnected == false || (prevMatch != null && prevMatch != SsidMatchResult.MATCH)
-    _state.update { it.copy(wifiSnapshot = netSnap) }
-    if (becameEligible && _state.value.automationStatus == AutomationStatus.RUNNING) {
-      scope.launch { evaluateOnce(allowAutoAuth = true) }
+    val stuckInNonMatchingState =
+      prevConnState == GuardianConnectionState.WIFI_DISCONNECTED ||
+        prevConnState == GuardianConnectionState.WRONG_SSID ||
+        (prevConnState == GuardianConnectionState.ERROR && prevMatch == SsidMatchResult.NO_TARGET_CONFIGURED)
+
+    if (becameEligible || stuckInNonMatchingState) {
+      val autoAllowed =
+        _state.value.automationStatus == AutomationStatus.RUNNING &&
+          _state.value.settings.autoReconnectEnabled &&
+          !autoRetryHaltedForError
+      _state.update {
+        it.copy(
+          wifiSnapshot = netSnap,
+          connectionState = GuardianConnectionState.CHECKING_CONNECTIVITY,
+          recoverableErrorReason = null,
+          statusMessage = "Red '${netSnap.targetSsid}' detectada. Comprobando conectividad…",
+        )
+      }
+      scope.launch { evaluateOnce(allowAutoAuth = autoAllowed) }
+    } else {
+      _state.update { it.copy(wifiSnapshot = netSnap) }
     }
   }
 

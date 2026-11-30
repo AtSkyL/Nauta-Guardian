@@ -73,13 +73,15 @@ fun DashboardScreen(
   onRequestLocationPermission: () -> Unit,
   onOpenSettings: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenLocationSettings: () -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
 ) {
   val coord = uiState.coordinatorState
   val net = uiState.networkSnapshot
   val session = coord.sessionSnapshot
   val scrollState = rememberScrollState()
 
-  val (stateLabel, stateTone) = stateVisuals(coord.connectionState)
+  val (stateLabel, stateTone) = stateVisuals(coord.connectionState, net.ssidMatch)
   val (autoLabel, autoTone) =
     when (coord.automationStatus) {
       AutomationStatus.RUNNING -> "Activa" to BadgeTone.SUCCESS
@@ -271,15 +273,34 @@ fun DashboardScreen(
           }
           Text(
             text =
-              "Por seguridad, Android oculta el nombre de la red Wi-Fi sin permiso y ubicación activos. Nauta Guardian nunca autenticará sin confirmar exactamente el SSID objetivo.",
+              if (!net.hasLocationPermission) {
+                "Android 10+ exige ubicación exacta (Precisa) para leer el nombre de la red Wi-Fi. Nauta Guardian nunca autenticará sin confirmar exactamente el SSID objetivo."
+              } else {
+                "Android bloquea el nombre del Wi-Fi mientras los Servicios de ubicación (GPS/Ubicación) estén desactivados. Actívalos para verificar el SSID."
+              },
             style = MaterialTheme.typography.bodySmall,
           )
-          if (!net.hasLocationPermission) {
-            Button(
-              onClick = onRequestLocationPermission,
-              modifier = Modifier.minimumInteractiveComponentSize(),
-            ) {
-              Text("Conceder permiso")
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!net.hasLocationPermission) {
+              Button(
+                onClick = onRequestLocationPermission,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Conceder permiso")
+              }
+              OutlinedButton(
+                onClick = onOpenAppSettings,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Ajustes app")
+              }
+            } else {
+              Button(
+                onClick = onOpenLocationSettings,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Activar ubicación")
+              }
             }
           }
         }
@@ -454,10 +475,18 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun stateVisuals(state: GuardianConnectionState): Pair<String, BadgeTone> =
+private fun stateVisuals(
+  state: GuardianConnectionState,
+  ssidMatch: SsidMatchResult,
+): Pair<String, BadgeTone> =
   when (state) {
     GuardianConnectionState.WIFI_DISCONNECTED -> "Wi-Fi desconectada" to BadgeTone.NEUTRAL
-    GuardianConnectionState.WRONG_SSID -> "Red Wi-Fi distinta" to BadgeTone.WARNING
+    GuardianConnectionState.WRONG_SSID ->
+      if (ssidMatch == SsidMatchResult.UNKNOWN_CURRENT_SSID) {
+        "SSID sin verificar" to BadgeTone.WARNING
+      } else {
+        "Red Wi-Fi distinta" to BadgeTone.WARNING
+      }
     GuardianConnectionState.CHECKING_CONNECTIVITY -> "Comprobando conectividad" to BadgeTone.INFO
     GuardianConnectionState.CONNECTED_NO_INTERNET -> "Wi-Fi sin Internet" to BadgeTone.ERROR
     GuardianConnectionState.CAPTIVE_PORTAL_DETECTED -> "Portal cautivo detectado" to BadgeTone.WARNING

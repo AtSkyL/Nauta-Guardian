@@ -145,6 +145,13 @@ fun PortalTestScreen(
         Text("Descubrir vía redirección HTTP")
       }
 
+      Text(
+        text =
+          "Nota de campo: la consulta posterior de sesión solo funciona si el formulario se descubre vía redirección cautiva HTTP antes de abrir Internet.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+
       when (val insp = uiState.portalInspectionResult) {
         null -> {
           Text(
@@ -483,6 +490,71 @@ fun PortalTestScreen(
         is SessionQueryResult.TlsError -> {
           StatusPill(label = "Error TLS", tone = BadgeTone.ERROR)
           Text(text = sessionRes.reason, style = MaterialTheme.typography.bodySmall)
+          sessionRes.preservedDataSession?.let { ds ->
+            TelemetryKeyValueRow(
+              label = "DataSession conservada",
+              value =
+                "cookies=${ds.observedCookieNames.joinToString().ifEmpty { "ninguna" }} • campos=${ds.capturedFields.keys.joinToString().ifEmpty { "ninguno" }}",
+              monoValue = true,
+            )
+          }
+        }
+      }
+
+      val currentQueryFailedOrUnverified =
+        when (val q = uiState.sessionQueryResult) {
+          is SessionQueryResult.TlsError -> true
+          is SessionQueryResult.StatusEvaluated -> q.info.state != NautaSessionState.ACTIVE_VERIFIED
+          null -> false
+        }
+      val preservedSnap = uiState.lastValidSessionSnapshot
+      if (preservedSnap != null && currentQueryFailedOrUnverified) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth().testTag("preserved_session_snapshot_card"),
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text(
+              text = "Últimos datos válidos conservados (${preservedSnap.sourceLabel})",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            TelemetryKeyValueRow(
+              label = "Estado previo",
+              value = preservedSnap.state.name,
+              monoValue = true,
+            )
+            TelemetryKeyValueRow(
+              label = "Tiempo previo",
+              value =
+                when (val rt = preservedSnap.remainingTime) {
+                  is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"
+                  is RemainingTimeResult.Unavailable -> "UNAVAILABLE — ${rt.reason}"
+                },
+              monoValue = preservedSnap.remainingTime is RemainingTimeResult.Confirmed,
+            )
+            TelemetryKeyValueRow(
+              label = "ATTRIBUTE_UUID",
+              value =
+                if (preservedSnap.dataSession.capturedFields.containsKey("ATTRIBUTE_UUID")) {
+                  "OBSERVED_CURRENT_PORTAL"
+                } else {
+                  "No observado"
+                },
+              monoValue = true,
+            )
+            TelemetryKeyValueRow(
+              label = "Cookies / Campos",
+              value =
+                "cookies=${preservedSnap.dataSession.observedCookieNames.joinToString().ifEmpty { "ninguna" }} • campos=${preservedSnap.dataSession.capturedFields.keys.joinToString()}",
+              monoValue = true,
+            )
+          }
         }
       }
     }

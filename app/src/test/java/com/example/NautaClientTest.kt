@@ -25,6 +25,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
 import io.ktor.http.headersOf
 import java.io.IOException
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -809,5 +810,123 @@ class NautaClientTest {
       val allLogs = logger.entries.value.joinToString("\n") { it.message }
       assertFalse(allLogs.contains("privuser@nauta.com.cu"))
       assertFalse(allLogs.contains("SecretPass!"))
+    }
+
+  @Test
+  fun `transient SSLException connection closed retries and preserves DataSession and INTERNET_AVAILABLE_SESSION_UNVERIFIED`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      var queryHits = 0
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <form action="https://secure.etecsa.net:8443//LoginServlet" method="POST">
+                      <input type="hidden" name="CSRFHW" value="csrf_ssl_1" />
+                      <input type="hidden" name="wlanuserip" value="10.212.95.83" />
+                      <input type="hidden" name="ssid" value="WIFI_ETECSA" />
+                      <input type="text" name="username" />
+                      <input type="password" name="password" />
+                    </form>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.SetCookie, "JSESSIONID=sess_ssl_1; Path=/"),
+              )
+            url.contains("//LoginServlet") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <script>
+                      var q = "/EtecsaQueryServlet";
+                      window.open("/web/online.do?ATTRIBUTE_UUID=uuid_ssl_999");
+                    </script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/EtecsaQueryServlet") -> {
+              queryHits++
+              throw SSLException("connection closed")
+            }
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client =
+        NautaClient(
+          engine = engine,
+          internetChecker = InternetChecker(engine, logger),
+          logger = logger,
+          config =
+            NautaClientConfig(
+              maxSessionQueryRetries = 2,
+              sessionQueryRetryDelayMs = 0L,
+            ),
+        )
+      client.inspectPortal()
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+
+      val queryRes =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        ) as SessionQueryResult.StatusEvaluated
+
+      assertEquals(3, queryHits)
+      assertEquals(NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED, queryRes.info.state)
+      assertTrue(queryRes.info.sentQueryParamNames.contains("ssid"))
+      assertEquals("uuid_ssl_999", queryRes.dataSessionSummary?.capturedFields?.get("ATTRIBUTE_UUID")?.value)
+    }
+
+  @Test
+  fun `certificate SSLHandshakeException still returns TlsError while preserving verified DataSession`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" ->
+              respond(sampleLoginHtml, HttpStatusCode.OK)
+            url.contains("/auth/submit") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <script>window.open("/web/online.do?ATTRIBUTE_UUID=uuid_cert_keep");</script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/EtecsaQueryServlet") ->
+              throw SSLHandshakeException("Trust anchor for certification path not found")
+            url.contains("generate_204") -> respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+
+      val queryRes =
+        client.querySessionStatus(
+          internetCheckConfig = probeConfig,
+          queryEndpointOverride = "https://secure.etecsa.net:8443/EtecsaQueryServlet",
+        )
+      assertTrue(queryRes is SessionQueryResult.TlsError)
+      val tlsErr = queryRes as SessionQueryResult.TlsError
+      assertEquals(
+        "uuid_cert_keep",
+        tlsErr.preservedDataSession?.capturedFields?.get("ATTRIBUTE_UUID")?.value,
+      )
     }
 }

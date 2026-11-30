@@ -241,5 +241,8 @@ sealed class SessionQueryResult {
     val dataSessionSummary: DataSession?,
   ) : SessionQueryResult()
 
-  data class TlsError(val reason: String) : SessionQueryResult()
+  data class TlsError(
+    val reason: String,
+    val preservedDataSession: DataSession? = null,
+  ) : SessionQueryResult()
 }

@@ -14,14 +14,18 @@ import com.example.core.logging.DiagnosticLogger
 import com.example.core.logging.InMemoryDiagnosticLogger
 import com.example.core.logging.LogSeverity
 import com.example.core.logging.SanitizedLogEntry
+import com.example.core.nauta.DataSession
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
 import com.example.core.nauta.NautaClientConfig
+import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
+import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +39,14 @@ enum class Fase1Tab {
   PORTAL,
   REPORT,
 }
+
+data class LastValidSessionSnapshot(
+  val state: NautaSessionState,
+  val remainingTime: RemainingTimeResult,
+  val dataSession: DataSession,
+  val capturedAtEpochMs: Long,
+  val sourceLabel: String,
+)
 
 data class NautaGuardianUiState(
   val activeTab: Fase1Tab = Fase1Tab.MONITOR,
@@ -54,6 +66,7 @@ data class NautaGuardianUiState(
   val queryEndpointInput: String = "",
   val isQueryingSession: Boolean = false,
   val sessionQueryResult: SessionQueryResult? = null,
+  val lastValidSessionSnapshot: LastValidSessionSnapshot? = null,
   val logs: List<SanitizedLogEntry> = emptyList(),
 )
 
@@ -109,6 +122,7 @@ class NautaGuardianViewModel private constructor(
     portalEngine =
       OkHttp.create {
         config {
+          connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
           dns(
             PortalAwareDns(
               logger = logger,
@@ -254,7 +268,38 @@ class NautaGuardianViewModel private constructor(
           password = current.passwordInput,
           internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
         )
-      internalState.update { it.copy(isAuthenticating = false, authResult = result) }
+      internalState.update { state ->
+        val updatedSnapshot =
+          when (result) {
+            is NautaAuthResult.Authenticated -> {
+              val ds = result.dataSession
+              val info = result.sessionInfo
+              if (ds != null &&
+                (info?.state == NautaSessionState.ACTIVE_VERIFIED ||
+                  ds.capturedFields.containsKey("ATTRIBUTE_UUID"))
+              ) {
+                LastValidSessionSnapshot(
+                  state = info?.state ?: NautaSessionState.ACTIVE_VERIFIED,
+                  remainingTime =
+                    info?.remainingTime
+                      ?: RemainingTimeResult.Unavailable("Sesión autenticada sin tiempo aún."),
+                  dataSession = ds,
+                  capturedAtEpochMs = System.currentTimeMillis(),
+                  sourceLabel = "Autenticación HTTP",
+                )
+              } else {
+                state.lastValidSessionSnapshot
+              }
+            }
+            is NautaAuthResult.InvalidCredentials -> null
+            else -> state.lastValidSessionSnapshot
+          }
+        state.copy(
+          isAuthenticating = false,
+          authResult = result,
+          lastValidSessionSnapshot = updatedSnapshot,
+        )
+      }
     }
   }
 
@@ -273,7 +318,34 @@ class NautaGuardianViewModel private constructor(
           queryEndpointOverride = current.queryEndpointInput.trim().takeIf { it.isNotEmpty() },
           usernameForExperimentalQuery = current.usernameInput.trim().takeIf { it.isNotEmpty() },
         )
-      internalState.update { it.copy(isQueryingSession = false, sessionQueryResult = result) }
+      internalState.update { state ->
+        val updatedSnapshot =
+          when (result) {
+            is SessionQueryResult.StatusEvaluated -> {
+              val info = result.info
+              val ds = result.dataSessionSummary
+              when {
+                info.state == NautaSessionState.EXPIRED_VERIFIED -> null
+                (info.state == NautaSessionState.ACTIVE_VERIFIED ||
+                  info.remainingTime is RemainingTimeResult.Confirmed) && ds != null ->
+                  LastValidSessionSnapshot(
+                    state = info.state,
+                    remainingTime = info.remainingTime,
+                    dataSession = ds,
+                    capturedAtEpochMs = System.currentTimeMillis(),
+                    sourceLabel = "Consulta de sesión",
+                  )
+                else -> state.lastValidSessionSnapshot
+              }
+            }
+            is SessionQueryResult.TlsError -> state.lastValidSessionSnapshot
+          }
+        state.copy(
+          isQueryingSession = false,
+          sessionQueryResult = result,
+          lastValidSessionSnapshot = updatedSnapshot,
+        )
+      }
     }
   }
 
@@ -354,8 +426,25 @@ class NautaGuardianViewModel private constructor(
           )
         }
       }
-      is SessionQueryResult.TlsError -> sb.appendLine("Consulta sesión: Error TLS (${q.reason})")
+      is SessionQueryResult.TlsError -> {
+        sb.appendLine("Consulta sesión: Error TLS (${q.reason})")
+        q.preservedDataSession?.let { ds ->
+          sb.appendLine(
+            "DataSession (memoria, sin username): cookies=${ds.observedCookieNames.joinToString()}, candidato=${ds.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${ds.sanitizedFieldSummary()}",
+          )
+        }
+      }
       null -> sb.appendLine("Consulta sesión: No ejecutada")
+    }
+    s.lastValidSessionSnapshot?.let { snap ->
+      val snapTime =
+        when (val rt = snap.remainingTime) {
+          is RemainingTimeResult.Confirmed -> "${rt.remainingSeconds}s (${rt.portalSource})"
+          is RemainingTimeResult.Unavailable -> "UNAVAILABLE (${rt.reason})"
+        }
+      sb.appendLine(
+        "Último snapshot válido conservado (${snap.sourceLabel}): state=${snap.state.name}, tiempo=$snapTime, cookies=${snap.dataSession.observedCookieNames.joinToString()}, candidato=${snap.dataSession.queryEndpointCandidate?.substringBefore('?') ?: "ninguno"}, campos=${snap.dataSession.sanitizedFieldSummary()}",
+      )
     }
     sb.appendLine("--- Bitácora reciente ---")
     s.logs.takeLast(30).forEach { entry ->

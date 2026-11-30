@@ -21,8 +21,11 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.Parameters
 import io.ktor.http.Url
+import java.io.EOFException
 import java.io.IOException
+import java.net.SocketException
 import java.net.URI
+import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -53,10 +56,13 @@ class NautaClient(
   private var lastAuthAttemptEpochMs: Long? = null
   private var lastInspectedPlan: AuthSubmissionPlan? = null
   private var lastDataSession: DataSession? = null
+  private var lastVerifiedDataSession: DataSession? = null
   private var lastInspectedEntryUrl: String? = null
   private var lastTransientUsername: String? = null
 
   fun currentDataSession(): DataSession? = lastDataSession
+
+  fun lastVerifiedDataSession(): DataSession? = lastVerifiedDataSession
 
   suspend fun inspectPortalWithCaptiveDiscovery(
     fallbackEntryUrl: String = config.portalEntryUrl,
@@ -414,6 +420,7 @@ class NautaClient(
       }
 
       if (effectiveParsed.looksLikeLoginRejected) {
+        lastVerifiedDataSession = null
         logger.log("NautaClient", LogSeverity.WARNING, "Portal rechazó credenciales (HTTP $effectiveStatusCode).")
         return NautaAuthResult.InvalidCredentials(
           effectiveParsed.rejectedReason ?: "El portal rechazó las credenciales proporcionadas.",
@@ -518,6 +525,14 @@ class NautaClient(
           capturedFields = mergedFields,
         )
       lastDataSession = dataSession
+      if (mergedFields.containsKey("ATTRIBUTE_UUID") ||
+        effectiveParsed.looksLikeActiveSessionPage ||
+        effectiveParsed.verifiedRemainingSeconds != null
+      ) {
+        lastVerifiedDataSession = dataSession
+      } else if (effectiveParsed.looksLikeSessionExpiredPage) {
+        lastVerifiedDataSession = null
+      }
 
       logger.log(
         "NautaClient",
@@ -681,6 +696,7 @@ class NautaClient(
           logger.log("NautaClient", LogSeverity.ERROR, "Error TLS consultando estado de sesión.")
           return SessionQueryResult.TlsError(
             reason = e.message ?: "Error TLS al consultar el portal.",
+            preservedDataSession = lastVerifiedDataSession ?: lastDataSession,
           )
         }
       }
@@ -696,6 +712,12 @@ class NautaClient(
         authInProgressOrCooldown = cooldownActive,
       )
 
+    if (evaluated.state == NautaSessionState.ACTIVE_VERIFIED) {
+      lastDataSession?.let { lastVerifiedDataSession = it }
+    } else if (evaluated.state == NautaSessionState.EXPIRED_VERIFIED) {
+      lastVerifiedDataSession = null
+    }
+
     logger.log(
       "NautaClient",
       when (evaluated.state) {
@@ -709,7 +731,7 @@ class NautaClient(
 
     return SessionQueryResult.StatusEvaluated(
       info = evaluated,
-      dataSessionSummary = lastDataSession,
+      dataSessionSummary = lastDataSession ?: lastVerifiedDataSession,
     )
   }
 
@@ -951,7 +973,26 @@ class NautaClient(
           )
       }
     } catch (e: SSLException) {
-      throw e
+      if (isTransientSocketClosureSsl(e)) {
+        logger.log(
+          "NautaClient",
+          LogSeverity.WARNING,
+          "Cierre transitorio de conexión TLS en consulta (${e.message ?: e.javaClass.simpleName}); se conserva DataSession y se permite reintento.",
+        )
+        PortalQueryProbe(
+          outcome = PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR,
+          remainingTime =
+            RemainingTimeResult.Unavailable(
+              "El portal cerró la conexión TLS (${e.message ?: "connection closed"}).",
+            ),
+          protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+          detail = "Cierre transitorio TLS: ${e.message ?: e.javaClass.simpleName}",
+          attemptsMade = attempt,
+          sentQueryParamNames = sentParamNames,
+        )
+      } else {
+        throw e
+      }
     } catch (e: IOException) {
       PortalQueryProbe(
         outcome = PortalQueryOutcome.TIMEOUT_OR_NETWORK_ERROR,
@@ -973,6 +1014,26 @@ class NautaClient(
     } finally {
       sensitiveValues.forEach { logger.unregisterSecret(it) }
     }
+  }
+
+  private fun isTransientSocketClosureSsl(e: SSLException): Boolean {
+    if (e is SSLPeerUnverifiedException) return false
+    val msg = e.message?.lowercase().orEmpty()
+    val causeChain = generateSequence<Throwable>(e) { it.cause }.toList()
+    val hasCertificateFailure =
+      causeChain.any { it is CertificateException } ||
+        msg.contains("trust") ||
+        msg.contains("cert") ||
+        msg.contains("anchor") ||
+        msg.contains("hostname") ||
+        msg.contains("untrusted")
+    if (hasCertificateFailure) return false
+    return msg.contains("connection closed") ||
+      msg.contains("closed by peer") ||
+      msg.contains("connection reset") ||
+      msg.contains("broken pipe") ||
+      msg.contains("unexpected eof") ||
+      causeChain.any { it is EOFException || it is SocketException }
   }
 
   private suspend fun executeServletRequest(
@@ -1028,6 +1089,12 @@ class NautaClient(
     }
     if ("wlanuserip" !in existingQueryKeys) {
       findCaptured("wlanuserip")?.let { params["wlanuserip"] = it }
+    }
+    if ("ssid" !in existingQueryKeys) {
+      findCaptured("ssid")?.let { params["ssid"] = it }
+    }
+    if ("domain" !in existingQueryKeys) {
+      findCaptured("domain")?.let { params["domain"] = it }
     }
     if (includeLoggerId && "loggerid" !in existingQueryKeys) {
       findCaptured("loggerId")?.let { params["loggerId"] = it }

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -29,6 +30,7 @@ import com.example.core.nauta.SessionQueryResult
 import com.example.core.nauta.SessionTracker
 import com.example.core.security.CredentialSaveResult
 import com.example.core.storage.GuardianSettings
+import com.example.core.update.UpdateUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -86,6 +88,7 @@ data class NautaGuardianUiState(
   val sessionQueryResult: SessionQueryResult? = null,
   val lastValidSessionSnapshot: LastValidSessionSnapshot? = null,
   val logs: List<SanitizedLogEntry> = emptyList(),
+  val updateState: UpdateUiState = UpdateUiState(),
 )
 
 class NautaGuardianViewModel(
@@ -105,12 +108,14 @@ class NautaGuardianViewModel(
   private val internetChecker = container.internetChecker
   private val nautaClient = container.nautaClient
   private val notifier: GuardianNotifier = container.notifier
+  private val updateManager = container.updateManager
 
   private val internalState =
     MutableStateFlow(
       NautaGuardianUiState(
         hasNotificationPermission = notifier.hasNotificationPermission(),
         credentialsEditingUnlocked = !credentialStore.status.value.hasStoredCredentials,
+        updateState = updateManager.state.value,
       ),
     )
 
@@ -120,7 +125,8 @@ class NautaGuardianViewModel(
       coordinator.state,
       networkInspector.snapshot,
       logger.entries,
-    ) { state, coordState, netSnap, logs ->
+      updateManager.state,
+    ) { state, coordState, netSnap, logs, updateUiState ->
       val nowMono = SystemClock.elapsedRealtime()
       val elapsedLive = coordState.sessionSnapshot.computeElapsedSeconds(nowMono)
       val retrySec =
@@ -134,11 +140,12 @@ class NautaGuardianViewModel(
         elapsedSecondsLive = elapsedLive,
         retryCountdownSeconds = retrySec,
         logs = logs,
+        updateState = updateUiState,
       )
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000L),
-      initialValue = NautaGuardianUiState(),
+      initialValue = NautaGuardianUiState(updateState = updateManager.state.value),
     )
 
   init {
@@ -392,6 +399,45 @@ class NautaGuardianViewModel(
 
   fun refreshNetworkState() {
     networkInspector.refreshSnapshot("Verificación manual de estado de red")
+    updateManager.refreshLocalStatus()
+  }
+
+  fun checkForUpdates() {
+    updateManager.checkForUpdates()
+  }
+
+  fun downloadUpdate() {
+    updateManager.downloadAndVerifyUpdate()
+  }
+
+  fun cancelUpdateDownload() {
+    updateManager.cancelDownload()
+  }
+
+  fun requestUpdateInstall(onLaunchIntent: (Intent) -> Unit) {
+    updateManager.requestInstall(onLaunchIntent)
+  }
+
+  fun createUnknownSourcesSettingsIntent(): Intent =
+    updateManager.createUnknownSourcesSettingsIntent()
+
+  fun createAccessibilitySettingsIntent(): Intent =
+    updateManager.createAccessibilitySettingsIntent()
+
+  fun onUnknownSourcesSettingsReturned() {
+    updateManager.onUnknownSourcesSettingsReturned()
+  }
+
+  fun onInstallFlowReturned() {
+    updateManager.onInstallFlowReturned()
+  }
+
+  fun onInstallLaunchFailed(reason: String) {
+    updateManager.onInstallLaunchFailed(reason)
+  }
+
+  fun dismissUpdate() {
+    updateManager.clearDownloadedUpdate()
   }
 
   fun updateCustomEndpointInput(value: String) {
@@ -622,6 +668,8 @@ class NautaGuardianViewModel(
       networkInspector.stopMonitoring()
       nautaClient.close()
       internetChecker.close()
+      container.releaseRepository.close()
+      container.apkDownloader.close()
     }
   }
 }

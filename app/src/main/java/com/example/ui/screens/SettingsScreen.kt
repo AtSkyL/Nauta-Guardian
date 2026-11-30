@@ -50,6 +50,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.storage.GuardianSettings
 import com.example.ui.NautaGuardianUiState
+import com.example.ui.components.AppUpdateSection
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TelemetryKeyValueRow
@@ -73,6 +74,13 @@ fun SettingsScreen(
   onNotificationsEnabledChanged: (Boolean) -> Unit,
   onRequestLocationPermission: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
+  onCheckForUpdates: () -> Unit = {},
+  onDownloadUpdate: () -> Unit = {},
+  onCancelUpdateDownload: () -> Unit = {},
+  onInstallUpdate: () -> Unit = {},
+  onOpenUnknownSourcesSettings: () -> Unit = {},
+  onDismissUpdate: () -> Unit = {},
+  onOpenAccessibilitySettings: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val scrollState = rememberScrollState()
@@ -389,6 +397,18 @@ fun SettingsScreen(
         }
       }
     }
+
+    // 5. Manual App Updates (GitHub Releases)
+    AppUpdateSection(
+      updateState = uiState.updateState,
+      onCheckForUpdates = onCheckForUpdates,
+      onDownloadUpdate = onDownloadUpdate,
+      onCancelDownload = onCancelUpdateDownload,
+      onInstallUpdate = onInstallUpdate,
+      onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+      onDismissUpdate = onDismissUpdate,
+      onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+    )
 
     Spacer(modifier = Modifier.height(12.dp))
   }

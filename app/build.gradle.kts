@@ -19,6 +19,13 @@ android {
     versionCode = 6
     versionName = "2.0.1"
 
+    val githubRepository =
+      System.getenv("GITHUB_REPOSITORY")
+        ?.trim()
+        ?.takeIf { it.matches(Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) }
+        ?: "AtSkyL/Nauta-Guardian"
+    buildConfigField("String", "GITHUB_REPOSITORY", "\"$githubRepository\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

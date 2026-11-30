@@ -4,4 +4,11 @@
     <string name="notification_channel_monitor_desc">Estado en curso de la supervisión de red Wi-Fi NAUTA mientras está activa.</string>
     <string name="notification_channel_alerts_name">Alertas de sesión</string>
     <string name="notification_channel_alerts_desc">Avisos cuando la sesión se conecta, expira o requiere atención manual.</string>
+    <string name="update_section_title">5. Actualizaciones</string>
+    <string name="update_check_button">Buscar actualizaciones</string>
+    <string name="update_download_install_button">Descargar e instalar actualización</string>
+    <string name="update_cancel_download_button">Cancelar descarga</string>
+    <string name="update_install_button">Instalar actualización</string>
+    <string name="update_allow_install_source_button">Permitir origen de instalación</string>
+    <string name="accessibility_open_settings_button">Abrir ajustes de accesibilidad</string>
 </resources>

@@ -155,6 +155,50 @@ fun NautaGuardianApp(
     }
   }
 
+  val unknownSourcesLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+      viewModel.onUnknownSourcesSettingsReturned()
+    }
+
+  val apkInstallLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+      viewModel.onInstallFlowReturned()
+    }
+
+  val openUnknownSourcesSettings = {
+    runCatching {
+      unknownSourcesLauncher.launch(viewModel.createUnknownSourcesSettingsIntent())
+    }.onFailure {
+      viewModel.onInstallLaunchFailed("No se pudieron abrir los ajustes de origen de instalación.")
+    }
+    Unit
+  }
+
+  val launchApkInstall = {
+    viewModel.requestUpdateInstall { installIntent ->
+      runCatching {
+        apkInstallLauncher.launch(installIntent)
+      }.onFailure {
+        viewModel.onInstallLaunchFailed(
+          "No se encontró un instalador de paquetes compatible en este dispositivo.",
+        )
+      }
+    }
+  }
+
+  val openAccessibilitySettings = {
+    runCatching {
+      context.startActivity(
+        viewModel.createAccessibilitySettingsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }
+    Unit
+  }
+
   if (uiState.activeTab != GuardianTab.PANEL) {
     BackHandler {
       viewModel.selectTab(GuardianTab.PANEL)
@@ -267,6 +311,13 @@ fun NautaGuardianApp(
                 onNotificationsEnabledChanged = viewModel::setNotificationsEnabled,
                 onRequestLocationPermission = requestLocationPermissions,
                 onRequestNotificationPermission = requestNotificationPermission,
+                onCheckForUpdates = viewModel::checkForUpdates,
+                onDownloadUpdate = viewModel::downloadUpdate,
+                onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                onInstallUpdate = launchApkInstall,
+                onOpenUnknownSourcesSettings = openUnknownSourcesSettings,
+                onDismissUpdate = viewModel::dismissUpdate,
+                onOpenAccessibilitySettings = openAccessibilitySettings,
                 modifier = contentModifier,
               )
             GuardianTab.PORTAL ->

@@ -51,6 +51,7 @@ import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationStatus
 import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
+import com.example.ui.AutomationStepId
 import com.example.ui.NautaGuardianUiState
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill
@@ -72,6 +73,16 @@ fun PortalTestScreen(
   onQuerySession: () -> Unit,
   modifier: Modifier = Modifier,
   onInspectViaCaptiveRedirect: () -> Unit = {},
+  onRunAllConfiguredSteps: () -> Unit = {},
+  onRunConfiguredStep: (AutomationStepId) -> Unit = {},
+  onManualSsidChanged: (String) -> Unit = {},
+  onVerifyManualSsid: () -> Unit = {},
+  onRequestLocationPermission: () -> Unit = {},
+  onCustomDnsChanged: (String) -> Unit = {},
+  onCustomEndpointChanged: (String) -> Unit = {},
+  onAddProbeEndpoint: () -> Unit = {},
+  onResetProbeEndpoints: () -> Unit = {},
+  onRunInternetCheck: () -> Unit = {},
 ) {
   val scrollState = rememberScrollState()
   var passwordVisible by rememberSaveable { mutableStateOf(false) }
@@ -80,9 +91,54 @@ fun PortalTestScreen(
     modifier = modifier.fillMaxSize().verticalScroll(scrollState).padding(16.dp),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
+    Surface(
+      color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+      shape = RoundedCornerShape(14.dp),
+      modifier = Modifier.fillMaxWidth().testTag("advanced_header_banner"),
+    ) {
+      Column(
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = "Modo Avanzado",
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+        Text(
+          text =
+            "Comprueba manualmente los pasos de la automatización con tu configuración guardada o ejecuta pruebas aisladas con datos introducidos manualmente.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+
+    ConfiguredAutomationStepsCard(
+      uiState = uiState,
+      onRunAllSteps = onRunAllConfiguredSteps,
+      onRunStep = onRunConfiguredStep,
+    )
+
+    ManualSsidCheckCard(
+      uiState = uiState,
+      onManualSsidChanged = onManualSsidChanged,
+      onVerifyManualSsid = onVerifyManualSsid,
+      onRequestLocationPermission = onRequestLocationPermission,
+    )
+
+    ManualInternetDnsProbeCard(
+      uiState = uiState,
+      onCustomDnsChanged = onCustomDnsChanged,
+      onCustomEndpointChanged = onCustomEndpointChanged,
+      onAddProbeEndpoint = onAddProbeEndpoint,
+      onResetProbeEndpoints = onResetProbeEndpoints,
+      onRunInternetCheck = onRunInternetCheck,
+    )
+
     // Section 1: Portal Inspection
     TelemetrySectionCard(
-      title = "1. Inspección del Portal NAUTA",
+      title = "Control Manual: Inspección del Portal HTTP",
       subtitle = "Captura redirecciones, TLS, cookies (sin valores) y formularios reales",
       icon = Icons.Outlined.Search,
     ) {
@@ -255,7 +311,7 @@ fun PortalTestScreen(
 
     // Section 2: Experimental NautaClient Auth Test
     TelemetrySectionCard(
-      title = "2. Cliente NAUTA Experimental",
+      title = "Control Manual: Autenticación HTTP",
       subtitle = "Credenciales solo en memoria • Verificación real post-auth",
       icon = Icons.AutoMirrored.Outlined.Login,
     ) {
@@ -387,7 +443,7 @@ fun PortalTestScreen(
 
     // Section 3: Session Status & Remaining Time Investigation
     TelemetrySectionCard(
-      title = "3. Consulta de Sesión y Tiempo",
+      title = "Control Manual: Consulta de Sesión y Tiempo",
       subtitle = "Usa endpoint detectado, URL experimental o entrada del portal con cookies activas",
       icon = Icons.Outlined.Timer,
     ) {

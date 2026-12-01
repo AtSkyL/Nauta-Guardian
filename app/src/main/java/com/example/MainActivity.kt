@@ -332,6 +332,16 @@ fun NautaGuardianApp(
                 onRunAuthTest = viewModel::runAuthenticationTest,
                 onQueryEndpointChanged = viewModel::updateQueryEndpoint,
                 onQuerySession = viewModel::querySessionStatus,
+                onRunAllConfiguredSteps = viewModel::runAllConfiguredAutomationSteps,
+                onRunConfiguredStep = viewModel::runConfiguredAutomationStep,
+                onManualSsidChanged = viewModel::updateManualSsidInput,
+                onVerifyManualSsid = viewModel::verifyManualSsid,
+                onRequestLocationPermission = requestLocationPermissions,
+                onCustomDnsChanged = viewModel::updateCustomDnsInput,
+                onCustomEndpointChanged = viewModel::updateCustomEndpointInput,
+                onAddProbeEndpoint = viewModel::addProbeEndpoint,
+                onResetProbeEndpoints = viewModel::resetProbeEndpoints,
+                onRunInternetCheck = viewModel::runInternetCheck,
                 modifier = contentModifier,
               )
             GuardianTab.DIAGNOSTICS ->
@@ -352,7 +362,7 @@ private fun tabLabel(tab: GuardianTab): String =
   when (tab) {
     GuardianTab.PANEL -> "Panel"
     GuardianTab.SETTINGS -> "Config"
-    GuardianTab.PORTAL -> "Portal"
+    GuardianTab.PORTAL -> "Avanzado"
     GuardianTab.DIAGNOSTICS -> "Diagnóstico"
   }
 

@@ -4,18 +4,24 @@ import com.example.core.logging.DiagnosticLogger
 import com.example.core.logging.LogSeverity
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.get
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import java.io.IOException
+import java.net.DatagramSocket
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.delay
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 
 data class ProbeEndpoint(
   val id: String,
@@ -40,16 +46,19 @@ data class ProbeResult(
   val latencyMs: Long,
   val detail: String,
   val redirectLocation: String? = null,
+  val resolvedAddresses: List<String> = emptyList(),
 )
 
 sealed class InternetCheckResult {
   abstract val probes: List<ProbeResult>
   abstract val checkedAtEpochMs: Long
+  abstract val dnsServerUsed: String?
 
   data class InternetAvailable(
     override val probes: List<ProbeResult>,
     override val checkedAtEpochMs: Long,
     val confirmedEndpointCount: Int,
+    override val dnsServerUsed: String? = null,
   ) : InternetCheckResult()
 
   data class CaptivePortalDetected(
@@ -57,18 +66,21 @@ sealed class InternetCheckResult {
     override val checkedAtEpochMs: Long,
     val portalTarget: String?,
     val evidence: String,
+    override val dnsServerUsed: String? = null,
   ) : InternetCheckResult()
 
   data class NoInternet(
     override val probes: List<ProbeResult>,
     override val checkedAtEpochMs: Long,
     val reason: String,
+    override val dnsServerUsed: String? = null,
   ) : InternetCheckResult()
 
   data class Inconclusive(
     override val probes: List<ProbeResult>,
     override val checkedAtEpochMs: Long,
     val reason: String,
+    override val dnsServerUsed: String? = null,
   ) : InternetCheckResult()
 }
 
@@ -78,6 +90,7 @@ data class InternetCheckerConfig(
   val requestTimeoutMs: Long = 4_500L,
   val maxRetriesPerEndpoint: Int = 1,
   val retryDelayMs: Long = 300L,
+  val customDnsServer: String? = null,
 ) {
   companion object {
     fun defaultEndpoints(): List<ProbeEndpoint> =
@@ -105,15 +118,23 @@ class InternetChecker(
   engine: HttpClientEngine,
   private val logger: DiagnosticLogger,
   private val clock: () -> Long = { System.currentTimeMillis() },
+  private val dnsSocketBinder: ((DatagramSocket) -> Unit)? = null,
+  private val customDnsEngineFactory: ((Dns) -> HttpClientEngine)? = null,
 ) {
-  private val client =
+  private val defaultClient = buildClient(engine, connectTimeoutMs = 4_000L, requestTimeoutMs = 5_000L)
+
+  private fun buildClient(
+    engine: HttpClientEngine,
+    connectTimeoutMs: Long,
+    requestTimeoutMs: Long,
+  ): HttpClient =
     HttpClient(engine) {
       followRedirects = false
       expectSuccess = false
       install(HttpTimeout) {
-        connectTimeoutMillis = 4_000L
-        requestTimeoutMillis = 5_000L
-        socketTimeoutMillis = 4_000L
+        connectTimeoutMillis = connectTimeoutMs
+        requestTimeoutMillis = requestTimeoutMs
+        socketTimeoutMillis = connectTimeoutMs
       }
     }
 
@@ -124,10 +145,69 @@ class InternetChecker(
         probes = emptyList(),
         checkedAtEpochMs = clock(),
         reason = "No hay endpoints de comprobación configurados.",
+        dnsServerUsed = config.customDnsServer?.trim()?.takeIf { it.isNotEmpty() },
       )
     }
 
-    val results = endpoints.map { endpoint -> probeWithRetry(endpoint, config) }
+    val rawCustomDns = config.customDnsServer?.trim()?.takeIf { it.isNotEmpty() }
+    var customDnsResolver: CustomUdpDns? = null
+    var temporaryClient: HttpClient? = null
+    val dnsLabel: String?
+
+    if (rawCustomDns != null) {
+      val parsedEndpoint = CustomUdpDns.parseDnsServerEndpoint(rawCustomDns)
+      if (parsedEndpoint == null) {
+        val reason =
+          "Servidor DNS personalizado inválido: '$rawCustomDns'. Usa una IP IPv4 o IPv6 válida (ej. 1.1.1.1 o 8.8.8.8:53)."
+        logger.log("InternetChecker", LogSeverity.ERROR, reason)
+        return InternetCheckResult.Inconclusive(
+          probes = emptyList(),
+          checkedAtEpochMs = clock(),
+          reason = reason,
+          dnsServerUsed = rawCustomDns,
+        )
+      }
+      dnsLabel = parsedEndpoint.displayLabel()
+      val resolver =
+        CustomUdpDns(
+          endpoint = parsedEndpoint,
+          socketBinder = dnsSocketBinder,
+          logger = logger,
+        )
+      customDnsResolver = resolver
+      val customEngine =
+        customDnsEngineFactory?.invoke(resolver)
+          ?: OkHttp.create {
+            config {
+              connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+              dns(resolver)
+            }
+          }
+      temporaryClient =
+        buildClient(
+          engine = customEngine,
+          connectTimeoutMs = config.connectTimeoutMs,
+          requestTimeoutMs = config.requestTimeoutMs,
+        )
+    } else {
+      dnsLabel = null
+    }
+
+    val activeClient = temporaryClient ?: defaultClient
+    val results =
+      try {
+        endpoints.map { endpoint ->
+          probeWithRetry(
+            httpClient = activeClient,
+            endpoint = endpoint,
+            config = config,
+            customDns = customDnsResolver,
+          )
+        }
+      } finally {
+        temporaryClient?.close()
+      }
+
     val reachableCount = results.count { it.category == ProbeCategory.INTERNET_REACHABLE }
     val captiveProbe =
       results.firstOrNull {
@@ -145,6 +225,7 @@ class InternetChecker(
             checkedAtEpochMs = clock(),
             portalTarget = captiveProbe.redirectLocation,
             evidence = captiveProbe.detail,
+            dnsServerUsed = dnsLabel,
           )
         }
         reachableCount >= 1 && captiveProbe == null -> {
@@ -152,6 +233,7 @@ class InternetChecker(
             probes = results,
             checkedAtEpochMs = clock(),
             confirmedEndpointCount = reachableCount,
+            dnsServerUsed = dnsLabel,
           )
         }
         captiveProbe != null && reachableCount >= 1 -> {
@@ -160,6 +242,7 @@ class InternetChecker(
             checkedAtEpochMs = clock(),
             reason =
               "Respuesta mixta: $reachableCount endpoint(s) reachable y posible portal en ${captiveProbe.endpoint.id}.",
+            dnsServerUsed = dnsLabel,
           )
         }
         tlsFailure != null && reachableCount == 0 -> {
@@ -168,6 +251,7 @@ class InternetChecker(
             checkedAtEpochMs = clock(),
             portalTarget = null,
             evidence = "Intercepción o error TLS al verificar Internet: ${tlsFailure.detail}",
+            dnsServerUsed = dnsLabel,
           )
         }
         networkFailures == results.size -> {
@@ -175,6 +259,7 @@ class InternetChecker(
             probes = results,
             checkedAtEpochMs = clock(),
             reason = results.firstOrNull()?.detail ?: "Todos los endpoints fallaron por red.",
+            dnsServerUsed = dnsLabel,
           )
         }
         else -> {
@@ -182,10 +267,12 @@ class InternetChecker(
             probes = results,
             checkedAtEpochMs = clock(),
             reason = "Ningún endpoint confirmó conectividad ni redirección inequívoca.",
+            dnsServerUsed = dnsLabel,
           )
         }
       }
 
+    val dnsNote = dnsLabel?.let { " [DNS $it]" } ?: ""
     logger.log(
       tag = "InternetChecker",
       severity =
@@ -195,19 +282,21 @@ class InternetChecker(
           is InternetCheckResult.NoInternet -> LogSeverity.ERROR
           is InternetCheckResult.Inconclusive -> LogSeverity.WARNING
         },
-      message = "Resultado conectividad: ${aggregated::class.simpleName} (${results.size} sondas).",
+      message = "Resultado conectividad$dnsNote: ${aggregated::class.simpleName} (${results.size} sondas).",
     )
     return aggregated
   }
 
   private suspend fun probeWithRetry(
+    httpClient: HttpClient,
     endpoint: ProbeEndpoint,
     config: InternetCheckerConfig,
+    customDns: CustomUdpDns?,
   ): ProbeResult {
     var lastResult: ProbeResult? = null
     val totalAttempts = 1 + config.maxRetriesPerEndpoint.coerceIn(0, 2)
     for (attempt in 1..totalAttempts) {
-      val result = probeOnce(endpoint, config)
+      val result = probeOnce(httpClient, endpoint, config, customDns)
       lastResult = result
       if (result.category != ProbeCategory.NETWORK_FAILURE) {
         return result
@@ -220,18 +309,24 @@ class InternetChecker(
   }
 
   private suspend fun probeOnce(
+    httpClient: HttpClient,
     endpoint: ProbeEndpoint,
     config: InternetCheckerConfig,
+    customDns: CustomUdpDns?,
   ): ProbeResult {
     val started = clock()
+    val host = runCatching { URI(endpoint.url).host }.getOrNull().orEmpty()
+    val resolvedIps = {
+      if (host.isNotBlank()) customDns?.resolvedAddressesForHost(host).orEmpty() else emptyList()
+    }
     return try {
       val response: HttpResponse =
-        client.get(endpoint.url) {
+        httpClient.get(endpoint.url) {
           headers.append(HttpHeaders.CacheControl, "no-store, no-cache")
           headers.append(HttpHeaders.Connection, "close")
         }
       val latency = (clock() - started).coerceAtLeast(0L)
-      classifyResponse(endpoint, response, latency)
+      classifyResponse(endpoint, response, latency, resolvedIps())
     } catch (e: SSLPeerUnverifiedException) {
       ProbeResult(
         endpoint = endpoint,
@@ -239,6 +334,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Certificado TLS no coincide (posible intercepción): ${e.message ?: "SSLPeerUnverified"}",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: SSLHandshakeException) {
       ProbeResult(
@@ -247,6 +343,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Fallo en handshake TLS: ${e.message ?: "SSLHandshakeException"}",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: SSLException) {
       ProbeResult(
@@ -255,6 +352,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Error TLS: ${e.message ?: "SSLException"}",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: UnknownHostException) {
       ProbeResult(
@@ -262,7 +360,8 @@ class InternetChecker(
         category = ProbeCategory.NETWORK_FAILURE,
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
-        detail = "DNS no resuelto para ${endpoint.id}",
+        detail = e.message?.takeIf { it.isNotBlank() } ?: "DNS no resuelto para ${endpoint.id}",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: SocketTimeoutException) {
       ProbeResult(
@@ -271,6 +370,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Timeout tras ${config.requestTimeoutMs}ms",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: IOException) {
       ProbeResult(
@@ -279,6 +379,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Error E/S: ${e.javaClass.simpleName}",
+        resolvedAddresses = resolvedIps(),
       )
     } catch (e: Exception) {
       ProbeResult(
@@ -287,6 +388,7 @@ class InternetChecker(
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
         detail = "Fallo de conexión: ${e.javaClass.simpleName}",
+        resolvedAddresses = resolvedIps(),
       )
     }
   }
@@ -295,6 +397,7 @@ class InternetChecker(
     endpoint: ProbeEndpoint,
     response: HttpResponse,
     latencyMs: Long,
+    resolvedAddresses: List<String>,
   ): ProbeResult {
     val status = response.status.value
     val location = response.headers[HttpHeaders.Location]
@@ -306,6 +409,7 @@ class InternetChecker(
         latencyMs = latencyMs,
         detail = "Redirección HTTP $status detectada",
         redirectLocation = sanitizeUrlForDisplay(location),
+        resolvedAddresses = resolvedAddresses,
       )
     }
 
@@ -327,6 +431,7 @@ class InternetChecker(
           httpStatus = status,
           latencyMs = latencyMs,
           detail = "HTTP $status verificado (${latencyMs}ms)",
+          resolvedAddresses = resolvedAddresses,
         )
       } else {
         ProbeResult(
@@ -335,6 +440,7 @@ class InternetChecker(
           httpStatus = status,
           latencyMs = latencyMs,
           detail = "HTTP $status con cuerpo inesperado (${bodyText.length} bytes)",
+          resolvedAddresses = resolvedAddresses,
         )
       }
     }
@@ -355,6 +461,7 @@ class InternetChecker(
         latencyMs = latencyMs,
         detail =
           "HTTP 200 en sonda ${endpoint.expectedStatusCode} (no se acepta como Internet sin firma esperada)",
+        resolvedAddresses = resolvedAddresses,
       )
     }
 
@@ -364,6 +471,7 @@ class InternetChecker(
       httpStatus = status,
       latencyMs = latencyMs,
       detail = "Estado HTTP inesperado: $status",
+      resolvedAddresses = resolvedAddresses,
     )
   }
 
@@ -373,6 +481,6 @@ class InternetChecker(
   }
 
   fun close() {
-    client.close()
+    defaultClient.close()
   }
 }

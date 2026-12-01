@@ -65,7 +65,17 @@ class NautaGuardianAppContainer(
         )
       }
     }
-  val internetChecker = InternetChecker(internetEngine, logger)
+  val internetChecker =
+    InternetChecker(
+      engine = internetEngine,
+      logger = logger,
+      dnsSocketBinder = { socket ->
+        val wifiNet = networkInspector.currentWifiNetworkContext().network
+        if (wifiNet != null) {
+          runCatching { wifiNet.bindSocket(socket) }
+        }
+      },
+    )
   val connectivityChecker = ConnectivityChecker(internetChecker, logger)
   val nautaClient = NautaClient(portalEngine, internetChecker, logger)
   val sessionTracker = SessionTracker()

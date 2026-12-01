@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
@@ -56,8 +57,14 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("settings_ssid_input").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("auto_reconnect_switch").performScrollTo().assertIsDisplayed()
 
+    composeTestRule.onNodeWithText("Avanzado").assertIsDisplayed()
     composeTestRule.onNodeWithTag("nav_tab_portal").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("run_configured_flow_button").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("manual_ssid_input").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("verify_manual_ssid_button").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("custom_dns_input").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("run_manual_internet_check_button").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("inspect_portal_button").performScrollTo().assertIsDisplayed()
 
     composeTestRule.onNodeWithTag("nav_tab_diagnostics").performClick()

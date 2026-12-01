@@ -39,8 +39,8 @@ import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.core.connectivity.InternetCheckResult
 import com.example.core.connectivity.ProbeCategory
-import com.example.ui.AutomationStepId
-import com.example.ui.AutomationStepStatus
+import com.example.core.coordinator.AutomationStepId
+import com.example.core.coordinator.AutomationStepStatus
 import com.example.ui.NautaGuardianUiState
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill
@@ -56,11 +56,14 @@ fun ConfiguredAutomationStepsCard(
   onRunStep: (AutomationStepId) -> Unit,
 ) {
   val coord = uiState.coordinatorState
-  val busy = uiState.isRunningConfiguredFlow || uiState.runningConfiguredStep != null
+  val busy =
+    uiState.isRunningConfiguredFlow ||
+      uiState.runningConfiguredStep != null ||
+      coord.isOperationInProgress
 
   TelemetrySectionCard(
     title = "Pruebas de Automatización (Config)",
-    subtitle = "Ejecuta paso a paso usando el SSID, portal y credenciales cifradas guardadas",
+    subtitle = "Sincronizado en tiempo real con Panel • SSID, portal y credenciales cifradas",
     icon = Icons.Outlined.VerifiedUser,
   ) {
     Surface(

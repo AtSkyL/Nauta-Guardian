@@ -121,6 +121,7 @@ class NautaGuardianAppContainer(
       sessionTracker = sessionTracker,
       logger = logger,
       scope = appScope,
+      directInternetProbe = { cfg -> internetChecker.check(cfg) },
       onAlert = { alert -> notifier.postAlert(alert) },
     ).apply {
       startObserving()

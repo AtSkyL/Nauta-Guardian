@@ -45,13 +45,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.core.coordinator.AutomationStepId
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationStatus
 import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
-import com.example.ui.AutomationStepId
 import com.example.ui.NautaGuardianUiState
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill

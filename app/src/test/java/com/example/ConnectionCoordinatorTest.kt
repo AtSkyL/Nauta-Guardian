@@ -12,6 +12,8 @@ import com.example.core.connectivity.ProbeCategory
 import com.example.core.connectivity.ProbeEndpoint
 import com.example.core.connectivity.ProbeResult
 import com.example.core.coordinator.AutomationStatus
+import com.example.core.coordinator.AutomationStepId
+import com.example.core.coordinator.AutomationStepStatus
 import com.example.core.coordinator.ConnectionCoordinator
 import com.example.core.coordinator.GuardianConnectionState
 import com.example.core.coordinator.NautaPortalGateway
@@ -173,6 +175,26 @@ class ConnectionCoordinatorTest {
         redirectTarget = "https://secure.etecsa.net:8443/web/online.do",
       )
 
+    var queryResult: SessionQueryResult =
+      SessionQueryResult.StatusEvaluated(
+        info =
+          NautaSessionInfo(
+            state = NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED,
+            connectivityOutcome = com.example.core.nauta.ConnectivityOutcome.HTTP_204_VERIFIED,
+            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+            remainingTime = RemainingTimeResult.Unavailable("No disponible"),
+            autoReauthDecision =
+              com.example.core.nauta.AutoReauthDecision.BLOCKED_INTERNET_AVAILABLE_WAIT,
+            note = "Sin confirmar",
+          ),
+        dataSessionSummary = null,
+      )
+
+    override suspend fun inspectPortal(entryUrl: String): PortalInspectionResult {
+      inspectCallCount++
+      return inspectResult
+    }
+
     override suspend fun inspectPortalWithCaptiveDiscovery(
       fallbackEntryUrl: String,
     ): PortalInspectionResult {
@@ -192,21 +214,10 @@ class ConnectionCoordinatorTest {
 
     override suspend fun querySessionStatus(
       internetCheckConfig: InternetCheckerConfig,
+      queryEndpointOverride: String?,
       usernameForExperimentalQuery: String?,
     ): SessionQueryResult {
-      return SessionQueryResult.StatusEvaluated(
-        info =
-          NautaSessionInfo(
-            state = NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED,
-            connectivityOutcome = com.example.core.nauta.ConnectivityOutcome.HTTP_204_VERIFIED,
-            protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
-            remainingTime = RemainingTimeResult.Unavailable("No disponible"),
-            autoReauthDecision =
-              com.example.core.nauta.AutoReauthDecision.BLOCKED_INTERNET_AVAILABLE_WAIT,
-            note = "Sin confirmar",
-          ),
-        dataSessionSummary = null,
-      )
+      return queryResult
     }
 
     override fun hasCapturedSessionCandidate(): Boolean = false
@@ -465,6 +476,117 @@ class ConnectionCoordinatorTest {
         coordinator.state.value.connectionState,
       )
       assertNull(coordinator.state.value.sessionSnapshot.authenticatedSinceMonotonicMs)
+    }
+
+  @Test
+  fun `automatic evaluateOnce synchronizes stepReports and last results in CoordinatorState`() =
+    runTest {
+      var monoNow = 25_000L
+      val logger = InMemoryDiagnosticLogger()
+      val wifi = FakeWifiMonitor(matchingWifiSnapshot())
+      val gateway = FakePortalGateway()
+      val checker = ConnectivityChecker({ captiveResult() }, logger)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+        )
+      coordinator.startObserving()
+      advanceUntilIdle()
+
+      coordinator.evaluateOnce(allowAutoAuth = true)
+
+      val state = coordinator.state.value
+      assertEquals(GuardianConnectionState.CONNECTED, state.connectionState)
+      assertNotNull(state.lastInternetResult)
+      assertNotNull(state.lastPortalInspectionResult)
+      assertNotNull(state.lastAuthResult)
+      assertNotNull(state.lastSessionQueryResult)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.CHECK_SSID]?.status)
+      assertEquals(AutomationStepStatus.WARNING, state.stepReports[AutomationStepId.PROBE_INTERNET]?.status)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.INSPECT_PORTAL]?.status)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.QUERY_SESSION]?.status)
+    }
+
+  @Test
+  fun `manual step flow and manual auth synchronize CoordinatorState and preserve custom DNS isolation`() =
+    runTest {
+      var monoNow = 30_000L
+      val logger = InMemoryDiagnosticLogger()
+      val wifi = FakeWifiMonitor(matchingWifiSnapshot())
+      val gateway = FakePortalGateway()
+      var checkerResult: InternetCheckResult = captiveResult()
+      val checker = ConnectivityChecker({ checkerResult }, logger, consecutiveFailuresToDeclareDrop = 2)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+          directInternetProbe = { cfg ->
+            noInternetResult().copy(dnsServerUsed = cfg.customDnsServer)
+          },
+        )
+      coordinator.startObserving()
+      advanceUntilIdle()
+
+      // 1. Run full configured step-by-step flow manually -> updates main Panel state too
+      coordinator.runAllConfiguredSteps()
+      var state = coordinator.state.value
+      assertEquals(GuardianConnectionState.CONNECTED, state.connectionState)
+      assertNotNull(state.sessionSnapshot.authenticatedSinceMonotonicMs)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status)
+
+      // 2. Experimental custom DNS failure must NOT pollute ConnectivityChecker or drop Panel state
+      val customRes =
+        coordinator.runManualInternetCheck(
+          InternetCheckerConfig(customDnsServer = "1.1.1.1"),
+        )
+      assertTrue(customRes is InternetCheckResult.NoInternet)
+      assertEquals("1.1.1.1", customRes.dnsServerUsed)
+      state = coordinator.state.value
+      assertEquals(GuardianConnectionState.CONNECTED, state.connectionState)
+      assertEquals(AutomationStepStatus.FAILED, state.stepReports[AutomationStepId.PROBE_INTERNET]?.status)
+
+      // 3. Manual session query confirming expired session updates both Step 5 and Panel state
+      gateway.queryResult =
+        SessionQueryResult.StatusEvaluated(
+          info =
+            NautaSessionInfo(
+              state = NautaSessionState.EXPIRED_VERIFIED,
+              connectivityOutcome = com.example.core.nauta.ConnectivityOutcome.CAPTIVE_INTERCEPTED,
+              protocolVerification = ProtocolVerificationCondition.PENDING_LIVE_VERIFICATION,
+              remainingTime = RemainingTimeResult.Unavailable("Expirada"),
+              autoReauthDecision = com.example.core.nauta.AutoReauthDecision.ALLOWED_EXPIRED_VERIFIED,
+              note = "Sesión cerrada en portal",
+            ),
+          dataSessionSummary = null,
+        )
+      coordinator.runManualSessionQuery(InternetCheckerConfig(), null, null)
+      state = coordinator.state.value
+      assertEquals(GuardianConnectionState.SESSION_EXPIRED, state.connectionState)
+      assertEquals(AutomationStepStatus.FAILED, state.stepReports[AutomationStepId.QUERY_SESSION]?.status)
+
+      // 4. Manual auth recovers CONNECTED state and Step 4/5
+      coordinator.runManualAuthTest("manual@nauta.com.cu", "secret", InternetCheckerConfig())
+      state = coordinator.state.value
+      assertEquals(GuardianConnectionState.CONNECTED, state.connectionState)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status)
+      assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.QUERY_SESSION]?.status)
+      assertFalse(logger.entries.value.any { it.message.contains("secret") })
     }
 
   private fun internetAvailableResult(): InternetCheckResult.InternetAvailable {

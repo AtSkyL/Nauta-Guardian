@@ -17,9 +17,13 @@ import com.example.core.connectivity.InternetCheckResult
 import com.example.core.connectivity.InternetCheckerConfig
 import com.example.core.connectivity.ProbeEndpoint
 import com.example.core.coordinator.AutomationStatus
+import com.example.core.coordinator.AutomationStepId
+import com.example.core.coordinator.AutomationStepReport
+import com.example.core.coordinator.AutomationStepStatus
 import com.example.core.coordinator.ConnectionCoordinator
 import com.example.core.coordinator.CoordinatorState
 import com.example.core.coordinator.GuardianConnectionState
+import com.example.core.coordinator.defaultAutomationStepReports
 import com.example.core.logging.DiagnosticLogger
 import com.example.core.logging.LogSeverity
 import com.example.core.logging.SanitizedLogEntry
@@ -28,7 +32,6 @@ import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClientConfig
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
-import com.example.core.nauta.ProtocolVerificationStatus
 import com.example.core.nauta.RemainingTimeResult
 import com.example.core.nauta.SessionQueryResult
 import com.example.core.nauta.SessionTracker
@@ -45,8 +48,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 enum class GuardianTab {
   PANEL,
@@ -62,37 +63,6 @@ data class LastValidSessionSnapshot(
   val capturedAtEpochMs: Long,
   val sourceLabel: String,
 )
-
-enum class AutomationStepId(
-  val stepNumber: Int,
-  val label: String,
-) {
-  CHECK_SSID(1, "1. Verificar Wi-Fi y SSID objetivo"),
-  PROBE_INTERNET(2, "2. Sondeo conectividad 204"),
-  INSPECT_PORTAL(3, "3. Descubrir e inspeccionar portal"),
-  AUTHENTICATE_CONFIGURED(4, "4. Autenticar con credenciales cifradas"),
-  QUERY_SESSION(5, "5. Consultar sesión y tiempo"),
-}
-
-enum class AutomationStepStatus {
-  PENDING,
-  RUNNING,
-  PASSED,
-  WARNING,
-  SKIPPED,
-  BLOCKED,
-  FAILED,
-}
-
-data class AutomationStepReport(
-  val step: AutomationStepId,
-  val status: AutomationStepStatus = AutomationStepStatus.PENDING,
-  val detail: String = "Sin ejecutar",
-  val updatedAtEpochMs: Long? = null,
-)
-
-fun defaultConfiguredStepReports(): Map<AutomationStepId, AutomationStepReport> =
-  AutomationStepId.entries.associateWith { AutomationStepReport(step = it) }
 
 data class NautaGuardianUiState(
   val activeTab: GuardianTab = GuardianTab.PANEL,
@@ -110,7 +80,7 @@ data class NautaGuardianUiState(
   val targetSsidInput: String = GuardianSettings.DEFAULT_TARGET_SSID,
   val networkSnapshot: NetworkSnapshot = NetworkSnapshot(),
   val configuredStepReports: Map<AutomationStepId, AutomationStepReport> =
-    defaultConfiguredStepReports(),
+    defaultAutomationStepReports(),
   val isRunningConfiguredFlow: Boolean = false,
   val runningConfiguredStep: AutomationStepId? = null,
   val manualSsidInput: String = GuardianSettings.DEFAULT_TARGET_SSID,
@@ -154,8 +124,6 @@ class NautaGuardianViewModel(
   private val notifier: GuardianNotifier = container.notifier
   private val updateManager = container.updateManager
 
-  private val stepCheckMutex = Mutex()
-
   private val internalState =
     MutableStateFlow(
       NautaGuardianUiState(
@@ -180,6 +148,16 @@ class NautaGuardianViewModel(
           ((target - nowMono + 999L) / 1_000L).coerceAtLeast(0L)
         }
       val manualMatch = SsidUtils.compare(netSnap.ssidState, state.manualSsidInput)
+      val preservedLastValid =
+        coordState.sessionSnapshot.lastValidSnapshot?.let { summary ->
+          LastValidSessionSnapshot(
+            state = summary.state,
+            remainingTime = summary.remainingTime,
+            dataSession = summary.dataSession,
+            capturedAtEpochMs = summary.capturedAtEpochMs,
+            sourceLabel = summary.sourceLabel,
+          )
+        }
       state.copy(
         coordinatorState = coordState,
         networkSnapshot = netSnap,
@@ -187,6 +165,14 @@ class NautaGuardianViewModel(
         manualSsidComparison = manualMatch,
         elapsedSecondsLive = elapsedLive,
         retryCountdownSeconds = retrySec,
+        configuredStepReports = coordState.stepReports,
+        isRunningConfiguredFlow = coordState.isRunningStepFlow,
+        runningConfiguredStep = coordState.runningStep,
+        internetResult = coordState.lastInternetResult,
+        portalInspectionResult = coordState.lastPortalInspectionResult,
+        authResult = coordState.lastAuthResult,
+        sessionQueryResult = coordState.lastSessionQueryResult,
+        lastValidSessionSnapshot = preservedLastValid,
         logs = logs,
         updateState = updateUiState,
       )
@@ -489,391 +475,18 @@ class NautaGuardianViewModel(
     updateManager.clearDownloadedUpdate()
   }
 
-  // --- Avanzado: Pruebas manuales de pasos con Config + Control Manual ---
+  // --- Avanzado: Pruebas manuales de pasos con Config + Control Manual sincronizados ---
 
   fun runConfiguredAutomationStep(stepId: AutomationStepId) {
     viewModelScope.launch {
-      stepCheckMutex.withLock {
-        if (internalState.value.isRunningConfiguredFlow || internalState.value.runningConfiguredStep != null) {
-          return@withLock
-        }
-        internalState.update { it.copy(runningConfiguredStep = stepId) }
-        try {
-          executeConfiguredStep(stepId)
-        } finally {
-          internalState.update { it.copy(runningConfiguredStep = null) }
-        }
-      }
+      coordinator.runConfiguredStep(stepId)
     }
   }
 
   fun runAllConfiguredAutomationSteps() {
     viewModelScope.launch {
-      stepCheckMutex.withLock {
-        if (internalState.value.isRunningConfiguredFlow || internalState.value.runningConfiguredStep != null) {
-          return@withLock
-        }
-        internalState.update {
-          it.copy(
-            isRunningConfiguredFlow = true,
-            configuredStepReports = defaultConfiguredStepReports(),
-          )
-        }
-        try {
-          val ssidReport = executeConfiguredStep(AutomationStepId.CHECK_SSID)
-          if (ssidReport.status != AutomationStepStatus.PASSED) {
-            markRemainingStepsSkipped(
-              afterStep = AutomationStepId.CHECK_SSID,
-              reason = "Detenido: el SSID configurado no está verificado.",
-            )
-            return@withLock
-          }
-
-          val internetReport = executeConfiguredStep(AutomationStepId.PROBE_INTERNET)
-          if (internetReport.status == AutomationStepStatus.FAILED) {
-            markRemainingStepsSkipped(
-              afterStep = AutomationStepId.PROBE_INTERNET,
-              reason = "Detenido: no hay respuesta de red para continuar.",
-            )
-            return@withLock
-          }
-
-          if (internetReport.status == AutomationStepStatus.PASSED) {
-            updateStepReport(
-              AutomationStepId.INSPECT_PORTAL,
-              AutomationStepStatus.SKIPPED,
-              "Internet 204 ya disponible; sin redirección cautiva pendiente.",
-            )
-            updateStepReport(
-              AutomationStepId.AUTHENTICATE_CONFIGURED,
-              AutomationStepStatus.SKIPPED,
-              "No requiere autenticación (acceso a Internet ya abierto).",
-            )
-            executeConfiguredStep(AutomationStepId.QUERY_SESSION)
-            return@withLock
-          }
-
-          val portalReport = executeConfiguredStep(AutomationStepId.INSPECT_PORTAL)
-          if (portalReport.status == AutomationStepStatus.FAILED) {
-            markRemainingStepsSkipped(
-              afterStep = AutomationStepId.INSPECT_PORTAL,
-              reason = "Detenido: no se obtuvo formulario de login válido.",
-            )
-            return@withLock
-          }
-
-          if (portalReport.status == AutomationStepStatus.WARNING) {
-            updateStepReport(
-              AutomationStepId.AUTHENTICATE_CONFIGURED,
-              AutomationStepStatus.SKIPPED,
-              "El portal ya indica sesión activa.",
-            )
-            executeConfiguredStep(AutomationStepId.QUERY_SESSION)
-            return@withLock
-          }
-
-          val authReport = executeConfiguredStep(AutomationStepId.AUTHENTICATE_CONFIGURED)
-          if (authReport.status == AutomationStepStatus.PASSED ||
-            authReport.status == AutomationStepStatus.WARNING
-          ) {
-            executeConfiguredStep(AutomationStepId.QUERY_SESSION)
-          } else {
-            updateStepReport(
-              AutomationStepId.QUERY_SESSION,
-              AutomationStepStatus.SKIPPED,
-              "Omitido porque la autenticación no se completó.",
-            )
-          }
-        } finally {
-          internalState.update {
-            it.copy(
-              isRunningConfiguredFlow = false,
-              runningConfiguredStep = null,
-            )
-          }
-        }
-      }
+      coordinator.runAllConfiguredSteps()
     }
-  }
-
-  private fun markRemainingStepsSkipped(afterStep: AutomationStepId, reason: String) {
-    AutomationStepId.entries
-      .filter { it.stepNumber > afterStep.stepNumber }
-      .forEach { step ->
-        updateStepReport(step, AutomationStepStatus.SKIPPED, reason)
-      }
-  }
-
-  private fun updateStepReport(
-    step: AutomationStepId,
-    status: AutomationStepStatus,
-    detail: String,
-  ) {
-    val now = System.currentTimeMillis()
-    internalState.update { state ->
-      val updated = state.configuredStepReports.toMutableMap()
-      updated[step] =
-        AutomationStepReport(
-          step = step,
-          status = status,
-          detail = detail,
-          updatedAtEpochMs = now,
-        )
-      state.copy(configuredStepReports = updated)
-    }
-  }
-
-  private suspend fun executeConfiguredStep(stepId: AutomationStepId): AutomationStepReport {
-    updateStepReport(stepId, AutomationStepStatus.RUNNING, "Ejecutando…")
-    val coordSettings = coordinator.state.value.settings
-    when (stepId) {
-      AutomationStepId.CHECK_SSID -> {
-        networkInspector.refreshSnapshot("Prueba manual paso 1: SSID configurado")
-        val snap = networkInspector.snapshot.value
-        val (status, detail) =
-          when {
-            !snap.isWifiConnected ->
-              AutomationStepStatus.FAILED to "Wi-Fi desconectada (${snap.localLinkSummary})."
-            snap.ssidMatch == SsidMatchResult.MATCH ->
-              AutomationStepStatus.PASSED to
-                "SSID '${snap.targetSsid}' verificado (${snap.localLinkSummary})."
-            snap.ssidMatch == SsidMatchResult.UNKNOWN_CURRENT_SSID -> {
-              val reason = (snap.ssidState as? SsidState.Unknown)?.reason ?: "desconocido"
-              AutomationStepStatus.BLOCKED to
-                "SSID sin verificar ($reason). Bloqueado por seguridad."
-            }
-            snap.ssidMatch == SsidMatchResult.NO_TARGET_CONFIGURED ->
-              AutomationStepStatus.FAILED to "No hay SSID objetivo configurado en Config."
-            else -> {
-              val current = (snap.ssidState as? SsidState.Resolved)?.normalizedSsid ?: "<otra red>"
-              AutomationStepStatus.BLOCKED to
-                "Red '$current' no coincide con '${snap.targetSsid}'. Bloqueado."
-            }
-          }
-        logger.log(
-          "PasoConfig",
-          if (status == AutomationStepStatus.PASSED) LogSeverity.SUCCESS else LogSeverity.WARNING,
-          "Paso 1 (SSID): $detail",
-        )
-        updateStepReport(stepId, status, detail)
-      }
-
-      AutomationStepId.PROBE_INTERNET -> {
-        val result = internetChecker.check(InternetCheckerConfig())
-        val (status, detail) =
-          when (result) {
-            is InternetCheckResult.InternetAvailable ->
-              AutomationStepStatus.PASSED to
-                "Internet 204 confirmada (${result.confirmedEndpointCount}/${result.probes.size} sondas)."
-            is InternetCheckResult.CaptivePortalDetected ->
-              AutomationStepStatus.WARNING to
-                "Portal cautivo detectado: ${result.evidence}${result.portalTarget?.let { " -> $it" } ?: ""}"
-            is InternetCheckResult.NoInternet ->
-              AutomationStepStatus.FAILED to "Sin salida a Internet: ${result.reason}"
-            is InternetCheckResult.Inconclusive ->
-              AutomationStepStatus.WARNING to "Sondeo inconcluso: ${result.reason}"
-          }
-        internalState.update { it.copy(internetResult = result) }
-        updateStepReport(stepId, status, detail)
-      }
-
-      AutomationStepId.INSPECT_PORTAL -> {
-        val result =
-          nautaClient.inspectPortalWithCaptiveDiscovery(
-            fallbackEntryUrl = coordSettings.portalEntryUrl,
-          )
-        internalState.update { it.copy(portalInspectionResult = result) }
-        val (status, detail) =
-          when (result) {
-            is PortalInspectionResult.TlsError ->
-              AutomationStepStatus.FAILED to "Error TLS estricto: ${result.reason}"
-            is PortalInspectionResult.NetworkError ->
-              AutomationStepStatus.FAILED to
-                "Portal inaccesible (${result.causeType}): ${result.message}"
-            is PortalInspectionResult.Success -> {
-              val r = result.report
-              when (r.verificationStatus) {
-                ProtocolVerificationStatus.OBSERVED_FORM_READY ->
-                  AutomationStepStatus.PASSED to
-                    "Formulario listo vía ${r.discoveryMode.name} (HTTP ${r.finalHttpStatus}, cookies=${r.cookieNamesOnly.joinToString().ifEmpty { "ninguna" }})."
-                ProtocolVerificationStatus.ALREADY_LOGGED_IN_OR_STATUS_PAGE ->
-                  AutomationStepStatus.WARNING to
-                    "Portal muestra sesión ya activa (${r.finalUrlWithoutQuery})."
-                else ->
-                  AutomationStepStatus.FAILED to
-                    "Respuesta sin formulario válido (${r.verificationStatus.name})."
-              }
-            }
-          }
-        updateStepReport(stepId, status, detail)
-      }
-
-      AutomationStepId.AUTHENTICATE_CONFIGURED -> {
-        networkInspector.refreshSnapshot("Prueba manual paso 4: verificar SSID antes de auth")
-        val snap = networkInspector.snapshot.value
-        if (!snap.isWifiConnected || snap.ssidMatch != SsidMatchResult.MATCH) {
-          val reason =
-            if (!snap.isWifiConnected) {
-              "Wi-Fi desconectada."
-            } else {
-              "SSID no coincide o sin verificar (${snap.ssidMatch.name})."
-            }
-          val detail = "Bloqueado por guardia de seguridad: $reason"
-          logger.log("PasoConfig", LogSeverity.WARNING, "Paso 4 bloqueado: $reason")
-          updateStepReport(stepId, AutomationStepStatus.BLOCKED, detail)
-          return internalState.value.configuredStepReports[stepId]!!
-        }
-
-        val creds = credentialStore.load()
-        if (creds == null) {
-          val detail = "No hay credenciales cifradas guardadas en Config."
-          updateStepReport(stepId, AutomationStepStatus.BLOCKED, detail)
-          return internalState.value.configuredStepReports[stepId]!!
-        }
-
-        var authRes =
-          nautaClient.authenticate(
-            username = creds.username,
-            password = creds.password,
-            internetCheckConfig = InternetCheckerConfig(),
-          )
-        if (authRes is NautaAuthResult.ProtocolNotVerified) {
-          val insp =
-            nautaClient.inspectPortalWithCaptiveDiscovery(
-              fallbackEntryUrl = coordSettings.portalEntryUrl,
-            )
-          internalState.update { it.copy(portalInspectionResult = insp) }
-          if (insp is PortalInspectionResult.Success &&
-            insp.report.verificationStatus == ProtocolVerificationStatus.OBSERVED_FORM_READY
-          ) {
-            authRes =
-              nautaClient.authenticate(
-                username = creds.username,
-                password = creds.password,
-                internetCheckConfig = InternetCheckerConfig(),
-              )
-          }
-        }
-
-        val (status, detail) =
-          when (authRes) {
-            is NautaAuthResult.Authenticated ->
-              if (authRes.verifiedInternet) {
-                AutomationStepStatus.PASSED to
-                  "Autenticado con credenciales guardadas y verificado por 204 (${authRes.redirectTarget ?: "OK"})."
-              } else {
-                AutomationStepStatus.WARNING to
-                  "Portal respondió OK, pero Internet 204 aún no confirma."
-              }
-            is NautaAuthResult.SessionAlreadyActive ->
-              if (authRes.verifiedInternet) {
-                AutomationStepStatus.PASSED to "Sesión ya activa confirmada por portal y 204."
-              } else {
-                AutomationStepStatus.WARNING to "Portal indica sesión activa sin 204 confirmado."
-              }
-            is NautaAuthResult.InvalidCredentials ->
-              AutomationStepStatus.FAILED to "Credenciales guardadas rechazadas: ${authRes.reason}"
-            is NautaAuthResult.DuplicateOrBlocked ->
-              AutomationStepStatus.BLOCKED to authRes.reason
-            is NautaAuthResult.TlsError ->
-              AutomationStepStatus.FAILED to "Error TLS estricto: ${authRes.reason}"
-            is NautaAuthResult.NetworkError ->
-              AutomationStepStatus.FAILED to "Error de red (${authRes.causeType}): ${authRes.message}"
-            is NautaAuthResult.UnexpectedResponse ->
-              AutomationStepStatus.FAILED to
-                "HTTP ${authRes.httpStatus}: ${authRes.diagnosticSummary}"
-            is NautaAuthResult.ProtocolNotVerified ->
-              AutomationStepStatus.FAILED to authRes.message
-          }
-
-        internalState.update { state ->
-          val updatedSnap =
-            when (authRes) {
-              is NautaAuthResult.Authenticated -> {
-                val ds = authRes.dataSession
-                val info = authRes.sessionInfo
-                if (ds != null &&
-                  (info?.state == NautaSessionState.ACTIVE_VERIFIED ||
-                    ds.capturedFields.containsKey("ATTRIBUTE_UUID"))
-                ) {
-                  LastValidSessionSnapshot(
-                    state = info?.state ?: NautaSessionState.ACTIVE_VERIFIED,
-                    remainingTime =
-                      info?.remainingTime
-                        ?: RemainingTimeResult.Unavailable("Sesión autenticada sin tiempo aún."),
-                    dataSession = ds,
-                    capturedAtEpochMs = System.currentTimeMillis(),
-                    sourceLabel = "Paso 4 (Config)",
-                  )
-                } else {
-                  state.lastValidSessionSnapshot
-                }
-              }
-              is NautaAuthResult.InvalidCredentials -> null
-              else -> state.lastValidSessionSnapshot
-            }
-          state.copy(authResult = authRes, lastValidSessionSnapshot = updatedSnap)
-        }
-        updateStepReport(stepId, status, detail)
-      }
-
-      AutomationStepId.QUERY_SESSION -> {
-        val result =
-          nautaClient.querySessionStatus(
-            internetCheckConfig = InternetCheckerConfig(),
-            usernameForExperimentalQuery = null,
-          )
-        val (status, detail) =
-          when (result) {
-            is SessionQueryResult.TlsError ->
-              AutomationStepStatus.FAILED to "Error TLS al consultar sesión: ${result.reason}"
-            is SessionQueryResult.StatusEvaluated -> {
-              val info = result.info
-              val timeStr =
-                when (val rt = info.remainingTime) {
-                  is RemainingTimeResult.Confirmed ->
-                    "${SessionTracker.formatDuration(rt.remainingSeconds)} (${rt.portalSource})"
-                  is RemainingTimeResult.Unavailable -> "No disponible (${rt.reason})"
-                }
-              val st =
-                when (info.state) {
-                  NautaSessionState.ACTIVE_VERIFIED -> AutomationStepStatus.PASSED
-                  NautaSessionState.INTERNET_AVAILABLE_SESSION_UNVERIFIED ->
-                    AutomationStepStatus.WARNING
-                  NautaSessionState.EXPIRED_VERIFIED -> AutomationStepStatus.FAILED
-                  NautaSessionState.INCONCLUSIVE -> AutomationStepStatus.WARNING
-                }
-              st to "${info.state.name} • Tiempo restante: $timeStr"
-            }
-          }
-        internalState.update { state ->
-          val updatedSnap =
-            when (result) {
-              is SessionQueryResult.StatusEvaluated -> {
-                val info = result.info
-                val ds = result.dataSessionSummary
-                when {
-                  info.state == NautaSessionState.EXPIRED_VERIFIED -> null
-                  (info.state == NautaSessionState.ACTIVE_VERIFIED ||
-                    info.remainingTime is RemainingTimeResult.Confirmed) && ds != null ->
-                    LastValidSessionSnapshot(
-                      state = info.state,
-                      remainingTime = info.remainingTime,
-                      dataSession = ds,
-                      capturedAtEpochMs = System.currentTimeMillis(),
-                      sourceLabel = "Paso 5 (Config)",
-                    )
-                  else -> state.lastValidSessionSnapshot
-                }
-              }
-              is SessionQueryResult.TlsError -> state.lastValidSessionSnapshot
-            }
-          state.copy(sessionQueryResult = result, lastValidSessionSnapshot = updatedSnap)
-        }
-        updateStepReport(stepId, status, detail)
-      }
-    }
-    return internalState.value.configuredStepReports[stepId]!!
   }
 
   fun updateManualSsidInput(value: String) {
@@ -932,14 +545,16 @@ class NautaGuardianViewModel(
     val customDns = current.customDnsInput.trim().takeIf { it.isNotEmpty() }
     internalState.update { it.copy(isCheckingInternet = true) }
     viewModelScope.launch {
-      val result =
-        internetChecker.check(
+      try {
+        coordinator.runManualInternetCheck(
           InternetCheckerConfig(
             endpoints = endpoints,
             customDnsServer = customDns,
           ),
         )
-      internalState.update { it.copy(isCheckingInternet = false, internetResult = result) }
+      } finally {
+        internalState.update { it.copy(isCheckingInternet = false) }
+      }
     }
   }
 
@@ -952,8 +567,11 @@ class NautaGuardianViewModel(
     val url = internalState.value.portalUrlInput.trim().ifEmpty { NautaClientConfig.DEFAULT_PORTAL_URL }
     internalState.update { it.copy(isInspectingPortal = true) }
     viewModelScope.launch {
-      val result = nautaClient.inspectPortal(url)
-      internalState.update { it.copy(isInspectingPortal = false, portalInspectionResult = result) }
+      try {
+        coordinator.runManualPortalInspection(entryUrl = url, viaCaptiveRedirect = false)
+      } finally {
+        internalState.update { it.copy(isInspectingPortal = false) }
+      }
     }
   }
 
@@ -962,8 +580,11 @@ class NautaGuardianViewModel(
     val fallbackUrl = internalState.value.portalUrlInput.trim().ifEmpty { NautaClientConfig.DEFAULT_PORTAL_URL }
     internalState.update { it.copy(isInspectingPortal = true) }
     viewModelScope.launch {
-      val result = nautaClient.inspectPortalWithCaptiveDiscovery(fallbackEntryUrl = fallbackUrl)
-      internalState.update { it.copy(isInspectingPortal = false, portalInspectionResult = result) }
+      try {
+        coordinator.runManualPortalInspection(entryUrl = fallbackUrl, viaCaptiveRedirect = true)
+      } finally {
+        internalState.update { it.copy(isInspectingPortal = false) }
+      }
     }
   }
 
@@ -985,43 +606,14 @@ class NautaGuardianViewModel(
     if (current.isAuthenticating) return
     internalState.update { it.copy(isAuthenticating = true) }
     viewModelScope.launch {
-      val result =
-        nautaClient.authenticate(
+      try {
+        coordinator.runManualAuthTest(
           username = current.usernameInput.trim(),
           password = current.passwordInput,
           internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
         )
-      internalState.update { state ->
-        val updatedSnapshot =
-          when (result) {
-            is NautaAuthResult.Authenticated -> {
-              val ds = result.dataSession
-              val info = result.sessionInfo
-              if (ds != null &&
-                (info?.state == NautaSessionState.ACTIVE_VERIFIED ||
-                  ds.capturedFields.containsKey("ATTRIBUTE_UUID"))
-              ) {
-                LastValidSessionSnapshot(
-                  state = info?.state ?: NautaSessionState.ACTIVE_VERIFIED,
-                  remainingTime =
-                    info?.remainingTime
-                      ?: RemainingTimeResult.Unavailable("Sesión autenticada sin tiempo aún."),
-                  dataSession = ds,
-                  capturedAtEpochMs = System.currentTimeMillis(),
-                  sourceLabel = "Autenticación HTTP",
-                )
-              } else {
-                state.lastValidSessionSnapshot
-              }
-            }
-            is NautaAuthResult.InvalidCredentials -> null
-            else -> state.lastValidSessionSnapshot
-          }
-        state.copy(
-          isAuthenticating = false,
-          authResult = result,
-          lastValidSessionSnapshot = updatedSnapshot,
-        )
+      } finally {
+        internalState.update { it.copy(isAuthenticating = false) }
       }
     }
   }
@@ -1035,39 +627,14 @@ class NautaGuardianViewModel(
     if (current.isQueryingSession) return
     internalState.update { it.copy(isQueryingSession = true) }
     viewModelScope.launch {
-      val result =
-        nautaClient.querySessionStatus(
+      try {
+        coordinator.runManualSessionQuery(
           internetCheckConfig = InternetCheckerConfig(endpoints = current.probeEndpoints),
           queryEndpointOverride = current.queryEndpointInput.trim().takeIf { it.isNotEmpty() },
           usernameForExperimentalQuery = current.usernameInput.trim().takeIf { it.isNotEmpty() },
         )
-      internalState.update { state ->
-        val updatedSnapshot =
-          when (result) {
-            is SessionQueryResult.StatusEvaluated -> {
-              val info = result.info
-              val ds = result.dataSessionSummary
-              when {
-                info.state == NautaSessionState.EXPIRED_VERIFIED -> null
-                (info.state == NautaSessionState.ACTIVE_VERIFIED ||
-                  info.remainingTime is RemainingTimeResult.Confirmed) && ds != null ->
-                  LastValidSessionSnapshot(
-                    state = info.state,
-                    remainingTime = info.remainingTime,
-                    dataSession = ds,
-                    capturedAtEpochMs = System.currentTimeMillis(),
-                    sourceLabel = "Consulta de sesión",
-                  )
-                else -> state.lastValidSessionSnapshot
-              }
-            }
-            is SessionQueryResult.TlsError -> state.lastValidSessionSnapshot
-          }
-        state.copy(
-          isQueryingSession = false,
-          sessionQueryResult = result,
-          lastValidSessionSnapshot = updatedSnapshot,
-        )
+      } finally {
+        internalState.update { it.copy(isQueryingSession = false) }
       }
     }
   }
@@ -1105,6 +672,11 @@ class NautaGuardianViewModel(
     )
     coord.recoverableErrorReason?.let { err ->
       sb.appendLine("Error recuperable actual: $err")
+    }
+    sb.appendLine("--- Pasos de automatización ---")
+    AutomationStepId.entries.forEach { stepId ->
+      val rep = s.configuredStepReports[stepId]
+      sb.appendLine("  ${stepId.label}: [${rep?.status?.name ?: "PENDING"}] ${rep?.detail ?: "Sin ejecutar"}")
     }
     s.lastValidSessionSnapshot?.let { snap ->
       val snapTime =

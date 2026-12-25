@@ -11,8 +11,13 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: "Compilar Release firmada y publicar GitHub Release"
+        required: false
+        type: boolean
+        default: true
       release_tag:
-        description: "Opcional: tag vX.Y.Z para publicar una Release firmada (dejar vacío para solo compilar Debug)"
+        description: "Opcional: tag vX.Y.Z exacto (si está vacío, usa v<versionName> de app/build.gradle.kts)"
         required: false
         type: string
         default: ""
@@ -21,8 +26,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) && 'nauta-guardian-release-publish' || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }}
+  group: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)) && 'nauta-guardian-release-publish' || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)) }}
 
 jobs:
   build:
@@ -84,7 +89,7 @@ jobs:
   release:
     name: Build Signed Release APK & Publish GitHub Release
     needs: build
-    if: success() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+    if: success() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -95,33 +100,73 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Validate release tag format
+      - name: Resolve and validate release tag
+        id: resolve_tag
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           MANUAL_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          AUTO_TAG="false"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG_NAME="$(printf '%s' "$MANUAL_RELEASE_TAG" | tr -d '[:space:]')"
+            if [ -z "$TAG_NAME" ]; then
+              AUTO_TAG="true"
+              GRADLE_VERSION=$(python3 - <<'PY'
+          import re, sys
+          with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
+              content = f.read()
+          match = re.search(r'(?m)^\s*versionName\s*=\s*"([^"]+)"', content)
+          if not match:
+              sys.exit("No se encontró versionName en app/build.gradle.kts")
+          print(match.group(1).strip())
+          PY
+              )
+              TAG_NAME="v${GRADLE_VERSION}"
+              echo "Detected version tag from app/build.gradle.kts: $TAG_NAME"
+            fi
           else
             TAG_NAME="$REF_NAME"
           fi
+
           if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag '$TAG_NAME' does not match required semver format vX.Y.Z."
             exit 1
           fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
-            echo "::error::Git tag '$TAG_NAME' already exists. Choose a new vX.Y.Z version tag."
-            exit 1
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG_EXISTS="false"
+            if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null || gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              TAG_EXISTS="true"
+            fi
+            if [ "$TAG_EXISTS" = "true" ]; then
+              if [ "$AUTO_TAG" = "true" ]; then
+                echo "::notice::La versión $TAG_NAME ya fue publicada o el tag ya existe. Incrementa versionCode y versionName en app/build.gradle.kts para publicar una nueva Release."
+                {
+                  echo "### Release omitida (sin cambios de versión)"
+                  echo "El tag o Release \`$TAG_NAME\` ya existe. Incrementa \`versionCode\` y \`versionName\` en \`app/build.gradle.kts\` para publicar una nueva versión."
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "should_publish=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              else
+                echo "::error::Git tag or Release '$TAG_NAME' already exists. Choose a new vX.Y.Z version tag."
+                exit 1
+              fi
+            fi
           fi
+
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
           echo "RESOLVED_TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
           echo "TAG_VERSION=${TAG_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Set up Android & Gradle environment
+        if: steps.resolve_tag.outputs.should_publish == 'true'
         uses: ./.github/actions/setup-android-env
 
       - name: Prepare Release keystore from GitHub Secrets
+        if: steps.resolve_tag.outputs.should_publish == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD_VAL: ${{ secrets.RELEASE_STORE_PASSWORD || secrets.STORE_PASSWORD }}
@@ -145,6 +190,7 @@ jobs:
           echo "RELEASE_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
       - name: Build signed Release APK
+        if: steps.resolve_tag.outputs.should_publish == 'true'
         env:
           KEYSTORE_PATH: ${{ env.RELEASE_KEYSTORE_FILE }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD || secrets.STORE_PASSWORD }}
@@ -154,6 +200,7 @@ jobs:
           bash .github/scripts/run-gradle-with-retry.sh gradle :app:assembleRelease --stacktrace
 
       - name: Verify Release APK signature, applicationId, versionCode, and compute SHA-256
+        if: steps.resolve_tag.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ env.RESOLVED_TAG_NAME }}
@@ -281,6 +328,7 @@ jobs:
           PY
 
       - name: Create GitHub Release with APK and update.json
+        if: steps.resolve_tag.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}

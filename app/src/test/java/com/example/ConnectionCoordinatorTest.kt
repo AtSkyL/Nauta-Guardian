@@ -25,6 +25,7 @@ import com.example.core.coordinator.RetryPolicy
 import com.example.core.logging.InMemoryDiagnosticLogger
 import com.example.core.nauta.DataSession
 import com.example.core.nauta.NautaAuthResult
+import com.example.core.nauta.NautaLogoutResult
 import com.example.core.nauta.NautaSessionInfo
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionReport
@@ -223,6 +224,19 @@ class ConnectionCoordinatorTest {
       usernameForExperimentalQuery: String?,
     ): SessionQueryResult {
       return queryResult
+    }
+
+    var logoutCallCount = 0
+    var logoutResult: NautaLogoutResult =
+      NautaLogoutResult.LoggedOut(
+        endpointUsed = "https://secure.etecsa.net:8443/LogoutServlet",
+        httpStatus = 200,
+        note = "HTTP 200",
+      )
+
+    override suspend fun logout(usernameForLogout: String?): NautaLogoutResult {
+      logoutCallCount++
+      return logoutResult
     }
 
     override fun hasCapturedSessionCandidate(): Boolean = false
@@ -682,6 +696,48 @@ class ConnectionCoordinatorTest {
       )
 
       collectJob.cancel()
+    }
+
+  @Test
+  fun `manual logout pauses running automation and clears active session snapshot`() =
+    runTest {
+      var monoNow = 10_000L
+      val logger = InMemoryDiagnosticLogger()
+      val wifi = FakeWifiMonitor(matchingWifiSnapshot())
+      val gateway = FakePortalGateway()
+      val checker = ConnectivityChecker({ captiveResult() }, logger)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+        )
+      coordinator.startObserving()
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+
+      coordinator.evaluateOnce(allowAutoAuth = true)
+      assertEquals(GuardianConnectionState.CONNECTED, coordinator.state.value.connectionState)
+      assertNotNull(coordinator.state.value.sessionSnapshot.authenticatedSinceMonotonicMs)
+
+      coordinator.startAutomation()
+      testScheduler.runCurrent()
+      assertEquals(AutomationStatus.RUNNING, coordinator.state.value.automationStatus)
+
+      val logoutRes = coordinator.logoutSession()
+      assertTrue(logoutRes is NautaLogoutResult.LoggedOut)
+      assertEquals(1, gateway.logoutCallCount)
+      assertEquals(GuardianConnectionState.SESSION_EXPIRED, coordinator.state.value.connectionState)
+      assertEquals(AutomationStatus.PAUSED, coordinator.state.value.automationStatus)
+      assertNull(coordinator.state.value.sessionSnapshot.authenticatedSinceMonotonicMs)
+      assertNull(coordinator.state.value.sessionSnapshot.lastValidSnapshot)
+      coordinator.stopAutomation()
     }
 
   private fun internetAvailableResult(): InternetCheckResult.InternetAvailable {

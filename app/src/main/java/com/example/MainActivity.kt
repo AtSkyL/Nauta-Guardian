@@ -154,6 +154,18 @@ fun NautaGuardianApp(
     Unit
   }
 
+  val openBatteryOptimizationSettings = {
+    runCatching {
+      context.startActivity(
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }.onFailure {
+      openAppPermissionSettings()
+    }
+    Unit
+  }
+
   val requestNotificationPermission = {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -328,6 +340,7 @@ fun NautaGuardianApp(
                 onOpenLocationSettings = openLocationSettings,
                 onOpenAppSettings = openAppPermissionSettings,
                 onOpenSettings = { viewModel.selectTab(GuardianTab.SETTINGS) },
+                onLogoutSession = viewModel::logoutSession,
                 modifier = contentModifier,
               )
             GuardianTab.SETTINGS ->
@@ -335,6 +348,9 @@ fun NautaGuardianApp(
                 uiState = uiState,
                 onTargetSsidDraftChanged = viewModel::updateTargetSsidDraft,
                 onSaveTargetSsid = viewModel::saveTargetSsid,
+                onPortalEntryUrlDraftChanged = viewModel::updatePortalEntryUrlDraft,
+                onSavePortalEntryUrl = viewModel::savePortalEntryUrl,
+                onResetPortalEntryUrl = viewModel::resetPortalEntryUrlToDefault,
                 onUsernameDraftChanged = viewModel::updateSettingsUsernameDraft,
                 onPasswordDraftChanged = viewModel::updateSettingsPasswordDraft,
                 onUnlockCredentialEditing = viewModel::unlockCredentialEditing,
@@ -347,6 +363,7 @@ fun NautaGuardianApp(
                 onRequestLocationPermission = requestLocationPermissions,
                 onRequestNotificationPermission = requestNotificationPermission,
                 onOpenLocationSettings = openLocationSettings,
+                onOpenBatteryOptimizationSettings = openBatteryOptimizationSettings,
                 onCheckForUpdates = viewModel::checkForUpdates,
                 onDownloadUpdate = viewModel::downloadUpdate,
                 onCancelUpdateDownload = viewModel::cancelUpdateDownload,
@@ -380,6 +397,7 @@ fun NautaGuardianApp(
                 onAddProbeEndpoint = viewModel::addProbeEndpoint,
                 onResetProbeEndpoints = viewModel::resetProbeEndpoints,
                 onRunInternetCheck = viewModel::runInternetCheck,
+                onLogoutSession = viewModel::logoutSession,
                 modifier = contentModifier,
               )
             GuardianTab.DIAGNOSTICS ->

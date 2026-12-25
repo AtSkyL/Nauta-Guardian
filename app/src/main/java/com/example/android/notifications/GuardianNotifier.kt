@@ -99,14 +99,54 @@ class GuardianNotifier(
     val automationSuffix =
       if (state.automationStatus == AutomationStatus.PAUSED) " (En pausa)" else ""
 
-    return NotificationCompat.Builder(appContext, CHANNEL_MONITOR)
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Nauta Guardian • $stateLabel$automationSuffix")
-      .setContentText("Red objetivo: ${state.settings.targetSsid} • ${state.statusMessage}")
-      .setOngoing(true)
-      .setOnlyAlertOnce(true)
-      .setContentIntent(openAppIntent)
-      .build()
+    val builder =
+      NotificationCompat.Builder(appContext, CHANNEL_MONITOR)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("Nauta Guardian • $stateLabel$automationSuffix")
+        .setContentText("Red objetivo: ${state.settings.targetSsid} • ${state.statusMessage}")
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openAppIntent)
+
+    if (state.automationStatus == AutomationStatus.RUNNING) {
+      val pauseIntent =
+        PendingIntent.getService(
+          appContext,
+          10,
+          com.example.android.service.GuardianMonitorService.buildActionIntent(
+            appContext,
+            com.example.android.service.GuardianMonitorService.ACTION_PAUSE,
+          ),
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      builder.addAction(0, "Pausar", pauseIntent)
+    } else if (state.automationStatus == AutomationStatus.PAUSED) {
+      val resumeIntent =
+        PendingIntent.getService(
+          appContext,
+          11,
+          com.example.android.service.GuardianMonitorService.buildActionIntent(
+            appContext,
+            com.example.android.service.GuardianMonitorService.ACTION_RESUME,
+          ),
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      builder.addAction(0, "Reanudar", resumeIntent)
+    }
+
+    val stopIntent =
+      PendingIntent.getService(
+        appContext,
+        12,
+        com.example.android.service.GuardianMonitorService.buildActionIntent(
+          appContext,
+          com.example.android.service.GuardianMonitorService.ACTION_STOP,
+        ),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    builder.addAction(0, "Detener", stopIntent)
+
+    return builder.build()
   }
 
   fun updateOngoingMonitorNotification(state: CoordinatorState) {

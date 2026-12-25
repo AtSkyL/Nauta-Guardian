@@ -58,9 +58,14 @@ class GuardianMonitorService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_STOP) {
-      stopSelf()
-      return START_NOT_STICKY
+    val app = application as? NautaGuardianApplication
+    when (intent?.action) {
+      ACTION_PAUSE -> app?.container?.coordinator?.pauseAutomation()
+      ACTION_RESUME -> app?.container?.coordinator?.startAutomation()
+      ACTION_STOP -> {
+        app?.container?.coordinator?.stopAutomation()
+        stopSelf()
+      }
     }
     return START_NOT_STICKY
   }
@@ -83,7 +88,12 @@ class GuardianMonitorService : Service() {
   }
 
   companion object {
-    private const val ACTION_STOP = "com.example.action.STOP_MONITOR_SERVICE"
+    const val ACTION_PAUSE = "com.example.action.PAUSE_MONITOR_SERVICE"
+    const val ACTION_RESUME = "com.example.action.RESUME_MONITOR_SERVICE"
+    const val ACTION_STOP = "com.example.action.STOP_MONITOR_SERVICE"
+
+    fun buildActionIntent(context: Context, action: String): Intent =
+      Intent(context, GuardianMonitorService::class.java).apply { this.action = action }
 
     fun start(context: Context): Boolean {
       return runCatching {

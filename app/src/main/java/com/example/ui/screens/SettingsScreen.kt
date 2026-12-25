@@ -63,6 +63,9 @@ fun SettingsScreen(
   uiState: NautaGuardianUiState,
   onTargetSsidDraftChanged: (String) -> Unit,
   onSaveTargetSsid: () -> Unit,
+  onPortalEntryUrlDraftChanged: (String) -> Unit = {},
+  onSavePortalEntryUrl: () -> Unit = {},
+  onResetPortalEntryUrl: () -> Unit = {},
   onUsernameDraftChanged: (String) -> Unit,
   onPasswordDraftChanged: (String) -> Unit,
   onUnlockCredentialEditing: () -> Unit,
@@ -75,6 +78,7 @@ fun SettingsScreen(
   onRequestLocationPermission: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
   onOpenLocationSettings: () -> Unit = {},
+  onOpenBatteryOptimizationSettings: () -> Unit = {},
   onCheckForUpdates: () -> Unit = {},
   onDownloadUpdate: () -> Unit = {},
   onCancelUpdateDownload: () -> Unit = {},
@@ -133,6 +137,39 @@ fun SettingsScreen(
             .testTag("save_ssid_button"),
       ) {
         Text("Guardar SSID objetivo")
+      }
+
+      HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+      OutlinedTextField(
+        value = uiState.portalEntryUrlDraft,
+        onValueChange = onPortalEntryUrlDraftChanged,
+        label = { Text("URL del portal NAUTA (HTTPS)") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        modifier = Modifier.fillMaxWidth().testTag("settings_portal_url_input"),
+      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Button(
+          onClick = onSavePortalEntryUrl,
+          modifier =
+            Modifier.weight(1f)
+              .minimumInteractiveComponentSize()
+              .testTag("save_portal_url_button"),
+        ) {
+          Text("Guardar URL")
+        }
+        OutlinedButton(
+          onClick = onResetPortalEntryUrl,
+          modifier =
+            Modifier.minimumInteractiveComponentSize()
+              .testTag("reset_portal_url_button"),
+        ) {
+          Text("Restaurar")
+        }
       }
     }
 
@@ -412,6 +449,27 @@ fun SettingsScreen(
                 Text("Conceder permiso de notificaciones")
               }
             }
+          }
+
+          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+          TelemetryKeyValueRow(
+            label = "Batería / Doze",
+            value =
+              if (uiState.isIgnoringBatteryOptimizations) "Sin restricciones"
+              else "Optimizada (Android puede pausar el servicio)",
+          )
+          OutlinedButton(
+            onClick = onOpenBatteryOptimizationSettings,
+            modifier =
+              Modifier.fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("open_battery_settings_button"),
+          ) {
+            Text(
+              if (uiState.isIgnoringBatteryOptimizations) "Revisar ajustes de batería"
+              else "Abrir ajustes de batería",
+            )
           }
         }
       }

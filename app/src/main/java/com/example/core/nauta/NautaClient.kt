@@ -226,6 +226,7 @@ class NautaClient(
           portalEntryUrl = cleanEntryUrl,
           loginActionUrl = selectedForm?.actionUrl,
           queryEndpointCandidate = parsed.queryEndpointCandidate,
+          logoutEndpointCandidate = parsed.logoutEndpointCandidate,
           capturedAtEpochMs = clock(),
           observedCookieNames = allCookies,
           capturedFields = parsed.observedParameters,
@@ -515,11 +516,14 @@ class NautaClient(
         }
       val resolvedQueryCandidate =
         effectiveParsed.queryEndpointCandidate ?: lastDataSession?.queryEndpointCandidate
+      val resolvedLogoutCandidate =
+        effectiveParsed.logoutEndpointCandidate ?: lastDataSession?.logoutEndpointCandidate
       val dataSession =
         DataSession(
           portalEntryUrl = lastInspectedEntryUrl ?: config.portalEntryUrl,
           loginActionUrl = plan.targetUrl,
           queryEndpointCandidate = resolvedQueryCandidate,
+          logoutEndpointCandidate = resolvedLogoutCandidate,
           capturedAtEpochMs = clock(),
           observedCookieNames = updatedCookies,
           capturedFields = mergedFields,
@@ -1016,6 +1020,130 @@ class NautaClient(
     }
   }
 
+  /**
+   * Cierre de sesión manual contra LogoutServlet usando el endpoint detectado o la base HTTPS del portal.
+   * Nunca inventa tokens ni desactiva TLS; redacta valores sensibles en logs.
+   */
+  suspend fun logout(usernameForLogout: String? = null): NautaLogoutResult {
+    val activeSession = lastDataSession ?: lastVerifiedDataSession
+    val basePortalUrl =
+      (activeSession?.portalEntryUrl ?: lastInspectedEntryUrl ?: config.portalEntryUrl).trim()
+    val logoutEndpoint =
+      (activeSession?.logoutEndpointCandidate
+        ?: runCatching {
+          val uri = URI(basePortalUrl)
+          val portPart = if (uri.port > 0) ":${uri.port}" else ""
+          "${uri.scheme}://${uri.host}$portPart/LogoutServlet"
+        }.getOrNull())
+        ?.trim()
+    if (logoutEndpoint.isNullOrEmpty() || !logoutEndpoint.startsWith("https://", ignoreCase = true)) {
+      return NautaLogoutResult.Unavailable(
+        "No se pudo determinar una URL HTTPS válida de LogoutServlet.",
+      )
+    }
+
+    val captured = activeSession?.capturedFields.orEmpty()
+    val existingKeys = extractQueryParamNames(logoutEndpoint).map { it.lowercase() }.toSet()
+    fun findField(vararg names: String): String? =
+      captured.entries.firstOrNull { entry ->
+        names.any { target -> entry.key.equals(target, ignoreCase = true) }
+      }?.value?.value?.trim()?.takeIf { it.isNotEmpty() }
+
+    val params = linkedMapOf<String, String>()
+    if ("attribute_uuid" !in existingKeys) {
+      findField("ATTRIBUTE_UUID", "attributeUuid")?.let { params["ATTRIBUTE_UUID"] = it }
+    }
+    if ("csrfhw" !in existingKeys) {
+      findField("CSRFHW")?.let { params["CSRFHW"] = it }
+    }
+    if ("wlanuserip" !in existingKeys) {
+      findField("wlanuserip")?.let { params["wlanuserip"] = it }
+    }
+    if ("loggerid" !in existingKeys) {
+      findField("loggerId")?.let { params["loggerId"] = it }
+    }
+    if ("ssid" !in existingKeys) {
+      findField("ssid")?.let { params["ssid"] = it }
+    }
+    if ("domain" !in existingKeys) {
+      findField("domain")?.let { params["domain"] = it }
+    }
+    val effectiveUser = usernameForLogout?.trim()?.takeIf { it.isNotEmpty() } ?: lastTransientUsername
+    if (!effectiveUser.isNullOrBlank() && "username" !in existingKeys) {
+      params["username"] = effectiveUser
+    }
+
+    if (params.isEmpty() && existingKeys.isEmpty()) {
+      return NautaLogoutResult.Unavailable(
+        "No hay datos de sesión en memoria (ATTRIBUTE_UUID / CSRFHW / cookies) para cerrar la sesión en el portal.",
+      )
+    }
+
+    val sensitiveValues =
+      buildList {
+        effectiveUser?.let { add(it) }
+        captured.values.filter { it.isSensitive && it.value.isNotBlank() }.forEach { add(it.value) }
+      }.distinct()
+    sensitiveValues.forEach { logger.registerSecret(it) }
+
+    val cleanEndpoint = stripQuery(logoutEndpoint)
+    logger.log(
+      "NautaClient",
+      LogSeverity.INFO,
+      "Enviando cierre de sesión manual a $cleanEndpoint con params=[${params.keys.joinToString()}].",
+    )
+
+    return try {
+      val (response, _, _) =
+        executeServletRequest(
+          queryEndpoint = logoutEndpoint,
+          paramsToSend = params,
+          refererUrl = basePortalUrl,
+        )
+      val status = response.status.value
+      val body = runCatching { response.bodyAsText() }.getOrDefault("")
+      val parsed = HtmlPortalParser.parse(body, cleanEndpoint)
+      if (status in 200..399 && !parsed.looksLikeQueryError) {
+        lastDataSession = null
+        lastVerifiedDataSession = null
+        lastInspectedPlan = null
+        lastTransientUsername = null
+        val note =
+          parsed.sanitizedResponseSnippet?.take(120)?.let { "HTTP $status ($it)" }
+            ?: "HTTP $status en $cleanEndpoint"
+        logger.log("NautaClient", LogSeverity.SUCCESS, "Sesión cerrada manualmente en el portal: $note.")
+        NautaLogoutResult.LoggedOut(
+          endpointUsed = cleanEndpoint,
+          httpStatus = status,
+          note = note,
+        )
+      } else {
+        val msg = "El portal no confirmó el cierre de sesión (HTTP $status${if (parsed.looksLikeQueryError) ", errorop" else ""})."
+        logger.log("NautaClient", LogSeverity.WARNING, msg)
+        NautaLogoutResult.Unavailable(msg)
+      }
+    } catch (e: SSLHandshakeException) {
+      logger.log("NautaClient", LogSeverity.ERROR, "Error TLS cerrando sesión manualmente.")
+      NautaLogoutResult.TlsError(e.message ?: "Error de handshake TLS")
+    } catch (e: SSLPeerUnverifiedException) {
+      logger.log("NautaClient", LogSeverity.ERROR, "Certificado TLS no verificado cerrando sesión.")
+      NautaLogoutResult.TlsError(e.message ?: "Certificado no confiable")
+    } catch (e: SSLException) {
+      if (isTransientSocketClosureSsl(e)) {
+        NautaLogoutResult.NetworkError("SSLException", e.message ?: "connection closed")
+      } else {
+        NautaLogoutResult.TlsError(e.message ?: "Error TLS")
+      }
+    } catch (e: IOException) {
+      logger.log("NautaClient", LogSeverity.ERROR, "Error de red cerrando sesión: ${e.javaClass.simpleName}")
+      NautaLogoutResult.NetworkError(e.javaClass.simpleName, e.message ?: "Error de red")
+    } catch (e: Exception) {
+      NautaLogoutResult.NetworkError(e.javaClass.simpleName, e.message ?: "Error inesperado")
+    } finally {
+      sensitiveValues.forEach { logger.unregisterSecret(it) }
+    }
+  }
+
   private fun isTransientSocketClosureSsl(e: SSLException): Boolean {
     if (e is SSLPeerUnverifiedException) return false
     val msg = e.message?.lowercase().orEmpty()
@@ -1255,6 +1383,7 @@ class NautaClient(
     return redirected.copy(
       hints = (base.hints + redirected.hints).distinct(),
       queryEndpointCandidate = redirected.queryEndpointCandidate ?: base.queryEndpointCandidate,
+      logoutEndpointCandidate = redirected.logoutEndpointCandidate ?: base.logoutEndpointCandidate,
       verifiedRemainingSeconds = redirected.verifiedRemainingSeconds ?: base.verifiedRemainingSeconds,
       observedParameters = mergedParams,
       scriptAlerts = (base.scriptAlerts + redirected.scriptAlerts).distinct(),

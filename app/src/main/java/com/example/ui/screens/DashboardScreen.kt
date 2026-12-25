@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LocationOn
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -35,8 +37,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,11 +83,13 @@ fun DashboardScreen(
   modifier: Modifier = Modifier,
   onOpenLocationSettings: () -> Unit = {},
   onOpenAppSettings: () -> Unit = {},
+  onLogoutSession: () -> Unit = {},
 ) {
   val coord = uiState.coordinatorState
   val net = uiState.networkSnapshot
   val session = coord.sessionSnapshot
   val scrollState = rememberScrollState()
+  var showLogoutConfirmDialog by rememberSaveable { mutableStateOf(false) }
 
   val (stateLabel, stateTone) = stateVisuals(coord.connectionState, net.ssidMatch)
   val (autoLabel, autoTone) =
@@ -452,6 +461,52 @@ fun DashboardScreen(
           valueColor = NautaTheme.diagnostic.warning,
         )
       }
+
+      if (coord.connectionState == GuardianConnectionState.CONNECTED ||
+        session.lastValidSnapshot != null
+      ) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+        OutlinedButton(
+          onClick = { showLogoutConfirmDialog = true },
+          enabled = !coord.isOperationInProgress && !coord.isLoggingOut,
+          modifier =
+            Modifier.fillMaxWidth()
+              .minimumInteractiveComponentSize()
+              .testTag("dashboard_logout_button"),
+        ) {
+          Icon(imageVector = Icons.AutoMirrored.Outlined.Logout, contentDescription = null)
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(if (coord.isLoggingOut) "Cerrando sesión…" else "Cerrar sesión NAUTA")
+        }
+      }
+    }
+
+    if (showLogoutConfirmDialog) {
+      AlertDialog(
+        onDismissRequest = { showLogoutConfirmDialog = false },
+        title = { Text("¿Cerrar sesión en el portal?") },
+        text = {
+          Text(
+            "Se enviará la solicitud de desconexión manual a LogoutServlet y se pausará la automatización para evitar que vuelva a conectarse de inmediato.",
+          )
+        },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              showLogoutConfirmDialog = false
+              onLogoutSession()
+            },
+            modifier = Modifier.testTag("confirm_logout_button"),
+          ) {
+            Text("Cerrar sesión")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { showLogoutConfirmDialog = false }) {
+            Text("Cancelar")
+          }
+        },
+      )
     }
 
     // Android Platform Limits Card

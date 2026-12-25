@@ -156,6 +156,7 @@ data class DataSession(
   val portalEntryUrl: String,
   val loginActionUrl: String?,
   val queryEndpointCandidate: String? = null,
+  val logoutEndpointCandidate: String? = null,
   val capturedAtEpochMs: Long,
   val observedCookieNames: List<String> = emptyList(),
   val capturedFields: Map<String, CapturedProtocolField> = emptyMap(),
@@ -245,4 +246,18 @@ sealed class SessionQueryResult {
     val reason: String,
     val preservedDataSession: DataSession? = null,
   ) : SessionQueryResult()
+}
+
+sealed class NautaLogoutResult {
+  data class LoggedOut(
+    val endpointUsed: String,
+    val httpStatus: Int,
+    val note: String,
+  ) : NautaLogoutResult()
+
+  data class Unavailable(val reason: String) : NautaLogoutResult()
+
+  data class TlsError(val reason: String) : NautaLogoutResult()
+
+  data class NetworkError(val causeType: String, val message: String) : NautaLogoutResult()
 }

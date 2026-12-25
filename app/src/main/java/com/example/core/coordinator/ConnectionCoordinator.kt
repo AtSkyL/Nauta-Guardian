@@ -14,6 +14,7 @@ import com.example.core.logging.DiagnosticLogger
 import com.example.core.logging.LogSeverity
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
+import com.example.core.nauta.NautaLogoutResult
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationStatus
@@ -100,6 +101,8 @@ data class CoordinatorState(
   val lastPortalInspectionResult: PortalInspectionResult? = null,
   val lastAuthResult: NautaAuthResult? = null,
   val lastSessionQueryResult: SessionQueryResult? = null,
+  val isLoggingOut: Boolean = false,
+  val lastLogoutResult: NautaLogoutResult? = null,
 )
 
 interface NautaPortalGateway {
@@ -118,6 +121,8 @@ interface NautaPortalGateway {
     queryEndpointOverride: String? = null,
     usernameForExperimentalQuery: String? = null,
   ): SessionQueryResult
+
+  suspend fun logout(usernameForLogout: String? = null): NautaLogoutResult
 
   fun hasCapturedSessionCandidate(): Boolean
 }
@@ -154,6 +159,9 @@ class NautaClientPortalGateway(
       queryEndpointOverride = queryEndpointOverride,
       usernameForExperimentalQuery = usernameForExperimentalQuery,
     )
+
+  override suspend fun logout(usernameForLogout: String?): NautaLogoutResult =
+    nautaClient.logout(usernameForLogout = usernameForLogout)
 
   override fun hasCapturedSessionCandidate(): Boolean =
     nautaClient.currentDataSession()?.capturedFields?.containsKey("ATTRIBUTE_UUID") == true ||
@@ -1834,6 +1842,91 @@ class ConnectionCoordinator(
           updatedAtEpochMs = now,
         )
       current.copy(stepReports = updated)
+    }
+  }
+
+  suspend fun logoutSession(usernameOverride: String? = null): NautaLogoutResult {
+    if (!cycleMutex.tryLock()) {
+      val busy = NautaLogoutResult.Unavailable("Hay otra operación de red en curso; espera un momento.")
+      _state.update { it.copy(lastLogoutResult = busy) }
+      return busy
+    }
+    _state.update { it.copy(isLoggingOut = true, isOperationInProgress = true) }
+    try {
+      val resolvedUser =
+        usernameOverride?.trim()?.takeIf { it.isNotEmpty() }
+          ?: credentialStore.load()?.username
+      val result = portalGateway.logout(usernameForLogout = resolvedUser)
+      when (result) {
+        is NautaLogoutResult.LoggedOut -> {
+          portalQueriedOnceForCurrentConnection = false
+          autoRetryHaltedForError = false
+          if (_state.value.automationStatus == AutomationStatus.RUNNING) {
+            loopJob?.cancel()
+            loopJob = null
+          }
+          val nextAutoStatus =
+            if (_state.value.automationStatus == AutomationStatus.RUNNING) {
+              AutomationStatus.PAUSED
+            } else {
+              _state.value.automationStatus
+            }
+          val updatedSession =
+            sessionTracker.markDisconnectedOrExpired(
+              clearValidSnapshot = true,
+              reason = "Sesión cerrada manualmente (${result.note}).",
+            )
+          setStepStatus(
+            AutomationStepId.QUERY_SESSION,
+            AutomationStepStatus.WARNING,
+            "Sesión cerrada manualmente en ${result.endpointUsed} (HTTP ${result.httpStatus}).",
+          )
+          _state.update { current ->
+            current.copy(
+              connectionState = GuardianConnectionState.SESSION_EXPIRED,
+              automationStatus = nextAutoStatus,
+              sessionSnapshot = updatedSession,
+              nextRetryAtMonotonicMs = null,
+              recoverableErrorReason = null,
+              lastLogoutResult = result,
+              statusMessage =
+                if (nextAutoStatus == AutomationStatus.PAUSED) {
+                  "Sesión cerrada manualmente. Automatización en pausa para evitar reconexión inmediata."
+                } else {
+                  "Sesión cerrada manualmente en el portal."
+                },
+            )
+          }
+        }
+        is NautaLogoutResult.Unavailable -> {
+          _state.update {
+            it.copy(
+              lastLogoutResult = result,
+              statusMessage = result.reason,
+            )
+          }
+        }
+        is NautaLogoutResult.TlsError -> {
+          _state.update {
+            it.copy(
+              lastLogoutResult = result,
+              statusMessage = "Error TLS cerrando sesión: ${result.reason}",
+            )
+          }
+        }
+        is NautaLogoutResult.NetworkError -> {
+          _state.update {
+            it.copy(
+              lastLogoutResult = result,
+              statusMessage = "Error de red cerrando sesión (${result.causeType}).",
+            )
+          }
+        }
+      }
+      return result
+    } finally {
+      _state.update { it.copy(isLoggingOut = false, isOperationInProgress = false) }
+      cycleMutex.unlock()
     }
   }
 

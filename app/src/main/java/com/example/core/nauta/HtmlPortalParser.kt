@@ -18,6 +18,7 @@ data class ParsedPortalDocument(
   val sanitizedResponseSnippet: String?,
   val redirectTargetCandidate: String? = null,
   val scriptAlerts: List<String> = emptyList(),
+  val logoutEndpointCandidate: String? = null,
 )
 
 object HtmlPortalParser {
@@ -213,13 +214,26 @@ object HtmlPortalParser {
       }
     }
 
-    val queryEndpointCandidate =
+    val logoutEndpointCandidate =
       allEndpointCandidates.firstOrNull {
+        it.contains("LogoutServlet", ignoreCase = true)
+      } ?: allEndpointCandidates.firstOrNull {
+        it.contains("logout", ignoreCase = true)
+      }
+
+    val queryCandidates =
+      allEndpointCandidates.filterNot {
+        it.contains("LogoutServlet", ignoreCase = true) ||
+          it.contains("logout", ignoreCase = true)
+      }
+
+    val queryEndpointCandidate =
+      queryCandidates.firstOrNull {
         it.contains("QueryServlet", ignoreCase = true) && it.contains('?')
       }
-        ?: allEndpointCandidates.firstOrNull { it.contains("QueryServlet", ignoreCase = true) }
-        ?: allEndpointCandidates.firstOrNull { it.contains("ATTRIBUTE_UUID", ignoreCase = true) }
-        ?: allEndpointCandidates.firstOrNull()
+        ?: queryCandidates.firstOrNull { it.contains("QueryServlet", ignoreCase = true) }
+        ?: queryCandidates.firstOrNull { it.contains("ATTRIBUTE_UUID", ignoreCase = true) }
+        ?: queryCandidates.firstOrNull()
 
     // Extrae inputs fuera de <form> con id/name de parámetros protocolarios conocidos.
     inputRegex.findAll(html).forEach { inputMatch ->
@@ -385,6 +399,7 @@ object HtmlPortalParser {
       sanitizedResponseSnippet = sanitizedSnippet,
       redirectTargetCandidate = redirectTargetCandidate,
       scriptAlerts = scriptAlerts,
+      logoutEndpointCandidate = logoutEndpointCandidate,
     )
   }
 

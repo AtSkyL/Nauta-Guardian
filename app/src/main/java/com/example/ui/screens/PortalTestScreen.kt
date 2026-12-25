@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Login
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.coordinator.AutomationStepId
 import com.example.core.nauta.NautaAuthResult
+import com.example.core.nauta.NautaLogoutResult
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.ProtocolVerificationStatus
@@ -85,6 +87,7 @@ fun PortalTestScreen(
   onAddProbeEndpoint: () -> Unit = {},
   onResetProbeEndpoints: () -> Unit = {},
   onRunInternetCheck: () -> Unit = {},
+  onLogoutSession: () -> Unit = {},
 ) {
   val scrollState = rememberScrollState()
   var passwordVisible by rememberSaveable { mutableStateOf(false) }
@@ -460,17 +463,57 @@ fun PortalTestScreen(
         modifier = Modifier.fillMaxWidth().testTag("query_endpoint_input"),
       )
 
-      OutlinedButton(
-        onClick = onQuerySession,
-        enabled = !uiState.isQueryingSession,
-        modifier =
-          Modifier.fillMaxWidth()
-            .minimumInteractiveComponentSize()
-            .testTag("query_session_button"),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        OutlinedButton(
+          onClick = onQuerySession,
+          enabled = !uiState.isQueryingSession && !uiState.coordinatorState.isLoggingOut,
+          modifier =
+            Modifier.weight(1f)
+              .minimumInteractiveComponentSize()
+              .testTag("query_session_button"),
+        ) {
+          Text(
+            if (uiState.isQueryingSession) "Consultando…"
+            else "Consultar Sesión",
+          )
+        }
+        OutlinedButton(
+          onClick = onLogoutSession,
+          enabled = !uiState.coordinatorState.isLoggingOut && !uiState.isQueryingSession,
+          modifier =
+            Modifier.minimumInteractiveComponentSize()
+              .testTag("portal_logout_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Outlined.Logout,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(if (uiState.coordinatorState.isLoggingOut) "Cerrando…" else "Logout")
+        }
+      }
+
+      uiState.coordinatorState.lastLogoutResult?.let { logoutRes ->
+        val (logoutLabel, logoutTone, logoutNote) =
+          when (logoutRes) {
+            is NautaLogoutResult.LoggedOut ->
+              Triple("Sesión cerrada", BadgeTone.SUCCESS, "${logoutRes.endpointUsed}: ${logoutRes.note}")
+            is NautaLogoutResult.Unavailable ->
+              Triple("Logout no confirmado", BadgeTone.WARNING, logoutRes.reason)
+            is NautaLogoutResult.TlsError ->
+              Triple("Error TLS logout", BadgeTone.ERROR, logoutRes.reason)
+            is NautaLogoutResult.NetworkError ->
+              Triple("Error red logout", BadgeTone.ERROR, "${logoutRes.causeType}: ${logoutRes.message}")
+          }
+        StatusPill(label = logoutLabel, tone = logoutTone)
         Text(
-          if (uiState.isQueryingSession) "Consultando…"
-          else "Consultar Estado de Sesión",
+          text = logoutNote,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
 

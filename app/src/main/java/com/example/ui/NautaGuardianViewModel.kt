@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -34,6 +36,7 @@ import com.example.core.logging.SanitizedLogEntry
 import com.example.core.nauta.DataSession
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClientConfig
+import com.example.core.nauta.NautaLogoutResult
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalInspectionResult
 import com.example.core.nauta.RemainingTimeResult
@@ -77,7 +80,9 @@ data class NautaGuardianUiState(
   val elapsedSecondsLive: Long? = null,
   val retryCountdownSeconds: Long? = null,
   val hasNotificationPermission: Boolean = true,
+  val isIgnoringBatteryOptimizations: Boolean = false,
   val targetSsidDraft: String = GuardianSettings.DEFAULT_TARGET_SSID,
+  val portalEntryUrlDraft: String = NautaClientConfig.DEFAULT_PORTAL_URL,
   val settingsUsernameDraft: String = "",
   val settingsPasswordDraft: String = "",
   val credentialsEditingUnlocked: Boolean = false,
@@ -139,6 +144,7 @@ class NautaGuardianViewModel(
     MutableStateFlow(
       NautaGuardianUiState(
         hasNotificationPermission = notifier.hasNotificationPermission(),
+        isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations(application),
         credentialsEditingUnlocked = !credentialStore.status.value.hasStoredCredentials,
         updateState = updateManager.state.value,
       ),
@@ -202,6 +208,7 @@ class NautaGuardianViewModel(
           internalState.update {
             it.copy(
               targetSsidDraft = coord.settings.targetSsid,
+              portalEntryUrlDraft = coord.settings.portalEntryUrl,
               manualSsidInput = coord.settings.targetSsid,
               portalUrlInput = coord.settings.portalEntryUrl,
               credentialsEditingUnlocked = !coord.credentialStatus.hasStoredCredentials,
@@ -292,6 +299,50 @@ class NautaGuardianViewModel(
         )
       }
       logger.log("SettingsStore", LogSeverity.INFO, "SSID objetivo actualizado a '$clean'.")
+    }
+  }
+
+  fun updatePortalEntryUrlDraft(value: String) {
+    internalState.update { it.copy(portalEntryUrlDraft = value, settingsFeedbackMessage = null) }
+  }
+
+  fun resetPortalEntryUrlToDefault() {
+    internalState.update {
+      it.copy(
+        portalEntryUrlDraft = NautaClientConfig.DEFAULT_PORTAL_URL,
+        settingsFeedbackMessage = null,
+      )
+    }
+  }
+
+  fun savePortalEntryUrl() {
+    val clean = internalState.value.portalEntryUrlDraft.trim().trimEnd('/')
+    val uri = runCatching { java.net.URI(clean) }.getOrNull()
+    if (clean.isEmpty() ||
+      uri == null ||
+      !uri.scheme.equals("https", ignoreCase = true) ||
+      uri.host.isNullOrBlank()
+    ) {
+      internalState.update {
+        it.copy(
+          settingsFeedbackMessage =
+            "La URL del portal debe ser HTTPS válida (ej. ${NautaClientConfig.DEFAULT_PORTAL_URL}).",
+          settingsFeedbackIsError = true,
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      settingsStore.updatePortalEntryUrl(clean)
+      internalState.update {
+        it.copy(
+          portalEntryUrlDraft = clean,
+          portalUrlInput = clean,
+          settingsFeedbackMessage = "URL del portal guardada: $clean",
+          settingsFeedbackIsError = false,
+        )
+      }
+      logger.log("SettingsStore", LogSeverity.INFO, "URL del portal actualizada a '$clean'.")
     }
   }
 
@@ -446,7 +497,26 @@ class NautaGuardianViewModel(
   fun refreshNetworkState() {
     networkInspector.refreshSnapshot("Verificación manual de estado de red")
     updateManager.refreshLocalStatus()
+    internalState.update {
+      it.copy(
+        hasNotificationPermission = notifier.hasNotificationPermission(),
+        isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations(getApplication()),
+      )
+    }
   }
+
+  fun logoutSession() {
+    val manualUser = internalState.value.usernameInput.trim().takeIf { it.isNotEmpty() }
+    viewModelScope.launch {
+      coordinator.logoutSession(usernameOverride = manualUser)
+    }
+  }
+
+  private fun checkIgnoringBatteryOptimizations(app: Application): Boolean =
+    runCatching {
+      val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      pm?.isIgnoringBatteryOptimizations(app.packageName) == true
+    }.getOrDefault(false)
 
   fun checkForUpdates() {
     updateManager.checkForUpdates()

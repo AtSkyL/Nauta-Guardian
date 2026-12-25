@@ -21,6 +21,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+enum class SsidLocationBlockReason {
+  NONE,
+  PERMISSION_DENIED,
+  LOCATION_SERVICES_DISABLED,
+}
+
 data class NetworkSnapshot(
   val isWifiConnected: Boolean = false,
   val targetSsid: String = "WIFI_ETECSA",
@@ -36,7 +42,16 @@ data class NetworkSnapshot(
   val privateDnsServerName: String? = null,
   val lastEvent: String = "Monitor detenido",
   val updatedAtEpochMs: Long = System.currentTimeMillis(),
-)
+) {
+  fun ssidLocationBlockReason(): SsidLocationBlockReason =
+    when {
+      !isWifiConnected || ssidMatch != SsidMatchResult.UNKNOWN_CURRENT_SSID ->
+        SsidLocationBlockReason.NONE
+      !hasLocationPermission -> SsidLocationBlockReason.PERMISSION_DENIED
+      !isLocationServiceEnabled -> SsidLocationBlockReason.LOCATION_SERVICES_DISABLED
+      else -> SsidLocationBlockReason.NONE
+    }
+}
 
 data class WifiNetworkContext(
   val network: Network?,

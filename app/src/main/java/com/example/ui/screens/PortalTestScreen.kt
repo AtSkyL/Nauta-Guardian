@@ -78,6 +78,8 @@ fun PortalTestScreen(
   onManualSsidChanged: (String) -> Unit = {},
   onVerifyManualSsid: () -> Unit = {},
   onRequestLocationPermission: () -> Unit = {},
+  onOpenLocationSettings: () -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
   onCustomDnsChanged: (String) -> Unit = {},
   onCustomEndpointChanged: (String) -> Unit = {},
   onAddProbeEndpoint: () -> Unit = {},
@@ -125,6 +127,8 @@ fun PortalTestScreen(
       onManualSsidChanged = onManualSsidChanged,
       onVerifyManualSsid = onVerifyManualSsid,
       onRequestLocationPermission = onRequestLocationPermission,
+      onOpenLocationSettings = onOpenLocationSettings,
+      onOpenAppSettings = onOpenAppSettings,
     )
 
     ManualInternetDnsProbeCard(

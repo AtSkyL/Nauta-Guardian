@@ -39,11 +39,17 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -54,6 +60,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.android.network.SsidLocationBlockReason
 import com.example.ui.GuardianTab
 import com.example.ui.NautaGuardianViewModel
 import com.example.ui.screens.DashboardScreen
@@ -199,6 +206,33 @@ fun NautaGuardianApp(
     Unit
   }
 
+  val snackbarHostState = remember { SnackbarHostState() }
+
+  LaunchedEffect(viewModel) {
+    viewModel.locationAlertEvents.collect { event ->
+      val actionLabel =
+        when (event.reason) {
+          SsidLocationBlockReason.PERMISSION_DENIED -> "Conceder"
+          SsidLocationBlockReason.LOCATION_SERVICES_DISABLED -> "Activar"
+          SsidLocationBlockReason.NONE -> null
+        }
+      snackbarHostState.currentSnackbarData?.dismiss()
+      val result =
+        snackbarHostState.showSnackbar(
+          message = event.message,
+          actionLabel = actionLabel,
+          duration = SnackbarDuration.Long,
+        )
+      if (result == SnackbarResult.ActionPerformed) {
+        when (event.reason) {
+          SsidLocationBlockReason.PERMISSION_DENIED -> requestLocationPermissions()
+          SsidLocationBlockReason.LOCATION_SERVICES_DISABLED -> openLocationSettings()
+          SsidLocationBlockReason.NONE -> Unit
+        }
+      }
+    }
+  }
+
   if (uiState.activeTab != GuardianTab.PANEL) {
     BackHandler {
       viewModel.selectTab(GuardianTab.PANEL)
@@ -211,6 +245,7 @@ fun NautaGuardianApp(
     Scaffold(
       modifier = Modifier.fillMaxSize(),
       contentWindowInsets = WindowInsets.safeDrawing,
+      snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
       topBar = {
         CenterAlignedTopAppBar(
           title = {
@@ -311,6 +346,7 @@ fun NautaGuardianApp(
                 onNotificationsEnabledChanged = viewModel::setNotificationsEnabled,
                 onRequestLocationPermission = requestLocationPermissions,
                 onRequestNotificationPermission = requestNotificationPermission,
+                onOpenLocationSettings = openLocationSettings,
                 onCheckForUpdates = viewModel::checkForUpdates,
                 onDownloadUpdate = viewModel::downloadUpdate,
                 onCancelUpdateDownload = viewModel::cancelUpdateDownload,
@@ -337,6 +373,8 @@ fun NautaGuardianApp(
                 onManualSsidChanged = viewModel::updateManualSsidInput,
                 onVerifyManualSsid = viewModel::verifyManualSsid,
                 onRequestLocationPermission = requestLocationPermissions,
+                onOpenLocationSettings = openLocationSettings,
+                onOpenAppSettings = openAppPermissionSettings,
                 onCustomDnsChanged = viewModel::updateCustomDnsInput,
                 onCustomEndpointChanged = viewModel::updateCustomEndpointInput,
                 onAddProbeEndpoint = viewModel::addProbeEndpoint,

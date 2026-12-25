@@ -8,14 +8,18 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.android.network.SsidLocationBlockReason
 import com.example.core.coordinator.AutomationStatus
 import com.example.core.coordinator.CoordinatorAlert
+import com.example.core.coordinator.CoordinatorAlertType
 import com.example.core.coordinator.CoordinatorState
 import com.example.core.coordinator.GuardianConnectionState
 
@@ -76,7 +80,12 @@ class GuardianNotifier(
     val stateLabel =
       when (state.connectionState) {
         GuardianConnectionState.WIFI_DISCONNECTED -> "Wi-Fi desconectada"
-        GuardianConnectionState.WRONG_SSID -> "SSID distinto al objetivo"
+        GuardianConnectionState.WRONG_SSID ->
+          when (state.wifiSnapshot.ssidLocationBlockReason()) {
+            SsidLocationBlockReason.PERMISSION_DENIED -> "Permiso de ubicación requerido para SSID"
+            SsidLocationBlockReason.LOCATION_SERVICES_DISABLED -> "Ubicación desactivada: no se lee el SSID"
+            SsidLocationBlockReason.NONE -> "SSID distinto al objetivo"
+          }
         GuardianConnectionState.CHECKING_CONNECTIVITY -> "Comprobando conectividad"
         GuardianConnectionState.CONNECTED_NO_INTERNET -> "Sin salida a Internet"
         GuardianConnectionState.CAPTIVE_PORTAL_DETECTED -> "Portal cautivo detectado"
@@ -119,7 +128,7 @@ class GuardianNotifier(
         },
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val notification =
+    val builder =
       NotificationCompat.Builder(appContext, CHANNEL_ALERTS)
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(alert.title)
@@ -127,10 +136,40 @@ class GuardianNotifier(
         .setStyle(NotificationCompat.BigTextStyle().bigText(alert.message))
         .setAutoCancel(true)
         .setContentIntent(openAppIntent)
-        .build()
+
+    if (alert.type == CoordinatorAlertType.SSID_LOCATION_REQUIRED) {
+      builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+      when (alert.locationBlockReason) {
+        SsidLocationBlockReason.LOCATION_SERVICES_DISABLED -> {
+          val locationPendingIntent =
+            PendingIntent.getActivity(
+              appContext,
+              2,
+              Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+              PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+          builder.addAction(0, "Activar ubicación", locationPendingIntent)
+        }
+        SsidLocationBlockReason.PERMISSION_DENIED -> {
+          val appSettingsPendingIntent =
+            PendingIntent.getActivity(
+              appContext,
+              3,
+              Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", appContext.packageName, null),
+              ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+              PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+          builder.addAction(0, "Permisos", appSettingsPendingIntent)
+        }
+        SsidLocationBlockReason.NONE -> Unit
+      }
+    }
+
     runCatching {
       NotificationManagerCompat.from(appContext)
-        .notify(ALERT_NOTIFICATION_BASE_ID + alert.type.ordinal, notification)
+        .notify(ALERT_NOTIFICATION_BASE_ID + alert.type.ordinal, builder.build())
     }
   }
 

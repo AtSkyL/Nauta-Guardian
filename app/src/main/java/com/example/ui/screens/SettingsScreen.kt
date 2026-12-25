@@ -74,6 +74,7 @@ fun SettingsScreen(
   onNotificationsEnabledChanged: (Boolean) -> Unit,
   onRequestLocationPermission: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
+  onOpenLocationSettings: () -> Unit = {},
   onCheckForUpdates: () -> Unit = {},
   onDownloadUpdate: () -> Unit = {},
   onCancelUpdateDownload: () -> Unit = {},
@@ -372,6 +373,24 @@ fun SettingsScreen(
                   .testTag("grant_location_permission_button"),
             ) {
               Text("Conceder ubicación para leer SSID")
+            }
+          }
+
+          TelemetryKeyValueRow(
+            label = "Servicios ubicación",
+            value =
+              if (uiState.networkSnapshot.isLocationServiceEnabled) "Activados"
+              else "Desactivados (Android bloquea el SSID sin ubicación activa)",
+          )
+          if (!uiState.networkSnapshot.isLocationServiceEnabled) {
+            OutlinedButton(
+              onClick = onOpenLocationSettings,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .minimumInteractiveComponentSize()
+                  .testTag("open_location_settings_button"),
+            ) {
+              Text("Activar servicios de ubicación")
             }
           }
 

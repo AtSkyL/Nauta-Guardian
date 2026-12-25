@@ -10,13 +10,19 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Opcional: tag vX.Y.Z para publicar una Release firmada (dejar vacío para solo compilar Debug)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/tags/v') && 'nauta-guardian-release-publish' || format('{0}-{1}', github.workflow, github.ref) }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+  group: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) && 'nauta-guardian-release-publish' || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }}
 
 jobs:
   build:
@@ -78,7 +84,7 @@ jobs:
   release:
     name: Build Signed Release APK & Publish GitHub Release
     needs: build
-    if: success() && startsWith(github.ref, 'refs/tags/v')
+    if: success() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -91,12 +97,25 @@ jobs:
 
       - name: Validate release tag format
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          MANUAL_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG_NAME="$(printf '%s' "$MANUAL_RELEASE_TAG" | tr -d '[:space:]')"
+          else
+            TAG_NAME="$REF_NAME"
+          fi
           if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag '$TAG_NAME' does not match required semver format vX.Y.Z."
             exit 1
           fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+            echo "::error::Git tag '$TAG_NAME' already exists. Choose a new vX.Y.Z version tag."
+            exit 1
+          fi
+          echo "RESOLVED_TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
           echo "TAG_VERSION=${TAG_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Set up Android & Gradle environment
@@ -137,7 +156,7 @@ jobs:
       - name: Verify Release APK signature, applicationId, versionCode, and compute SHA-256
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ env.RESOLVED_TAG_NAME }}
           TAG_VERSION: ${{ env.TAG_VERSION }}
         run: |
           set -euo pipefail
@@ -264,10 +283,17 @@ jobs:
       - name: Create GitHub Release with APK and update.json
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ env.RESOLVED_TAG_NAME }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            EXTRA_ARGS+=(--target "$TARGET_SHA")
+          fi
           gh release create "$TAG_NAME" \
+            "${EXTRA_ARGS[@]}" \
             release-dist/app-release.apk \
             release-dist/update.json \
             --title "Nauta Guardian $TAG_NAME" \

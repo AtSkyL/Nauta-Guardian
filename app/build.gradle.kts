@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.nautaguardian.qxmvkt"
     minSdk = 24
     targetSdk = 36
-    versionCode = 8
-    versionName = "2.2.0"
+    versionCode = 9
+    versionName = "2.2.1"
 
     val githubRepository =
       System.getenv("GITHUB_REPOSITORY")

@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.android.network.SsidLocationBlockReason
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.core.coordinator.AutomationStatus
@@ -245,12 +246,13 @@ fun DashboardScreen(
       }
     }
 
-    // Location permission alert if SSID hidden by Android
+    // Location permission / GPS alert if SSID hidden or blocked by Android
+    val locationBlockReason = net.ssidLocationBlockReason()
     if (!net.hasLocationPermission || !net.isLocationServiceEnabled) {
       Surface(
         color = NautaTheme.diagnostic.warningContainer,
         shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().testTag("dashboard_location_alert_banner"),
       ) {
         Column(
           modifier = Modifier.padding(14.dp),
@@ -265,8 +267,14 @@ fun DashboardScreen(
             Spacer(modifier = Modifier.width(8.dp))
             Text(
               text =
-                if (!net.hasLocationPermission) "Ubicación necesaria para verificar el SSID"
-                else "Servicios de ubicación desactivados",
+                when {
+                  locationBlockReason == SsidLocationBlockReason.PERMISSION_DENIED ->
+                    "Alerta: no se puede verificar el SSID (sin permiso)"
+                  locationBlockReason == SsidLocationBlockReason.LOCATION_SERVICES_DISABLED ->
+                    "Alerta: no se puede verificar el SSID (ubicación apagada)"
+                  !net.hasLocationPermission -> "Ubicación necesaria para verificar el SSID"
+                  else -> "Servicios de ubicación desactivados"
+                },
               style = MaterialTheme.typography.titleSmall,
               color = NautaTheme.diagnostic.warning,
             )
@@ -276,7 +284,7 @@ fun DashboardScreen(
               if (!net.hasLocationPermission) {
                 "Android 10+ exige ubicación exacta (Precisa) para leer el nombre de la red Wi-Fi. Nauta Guardian nunca autenticará sin confirmar exactamente el SSID objetivo."
               } else {
-                "Android bloquea el nombre del Wi-Fi mientras los Servicios de ubicación (GPS/Ubicación) estén desactivados. Actívalos para verificar el SSID."
+                "Android bloquea el nombre del Wi-Fi mientras los Servicios de ubicación (GPS/Ubicación) estén desactivados. Actívalos para verificar el SSID y permitir la reconexión."
               },
             style = MaterialTheme.typography.bodySmall,
           )
@@ -284,7 +292,8 @@ fun DashboardScreen(
             if (!net.hasLocationPermission) {
               Button(
                 onClick = onRequestLocationPermission,
-                modifier = Modifier.minimumInteractiveComponentSize(),
+                modifier =
+                  Modifier.minimumInteractiveComponentSize().testTag("grant_location_banner_button"),
               ) {
                 Text("Conceder permiso")
               }
@@ -297,7 +306,8 @@ fun DashboardScreen(
             } else {
               Button(
                 onClick = onOpenLocationSettings,
-                modifier = Modifier.minimumInteractiveComponentSize(),
+                modifier =
+                  Modifier.minimumInteractiveComponentSize().testTag("enable_location_services_button"),
               ) {
                 Text("Activar ubicación")
               }

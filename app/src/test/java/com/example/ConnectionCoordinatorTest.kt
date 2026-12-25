@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.android.network.NetworkSnapshot
+import com.example.android.network.SsidLocationBlockReason
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.android.network.WifiMonitor
@@ -15,7 +16,10 @@ import com.example.core.coordinator.AutomationStatus
 import com.example.core.coordinator.AutomationStepId
 import com.example.core.coordinator.AutomationStepStatus
 import com.example.core.coordinator.ConnectionCoordinator
+import com.example.core.coordinator.CoordinatorAlert
+import com.example.core.coordinator.CoordinatorAlertType
 import com.example.core.coordinator.GuardianConnectionState
+import com.example.core.coordinator.LocationSsidAlertEvent
 import com.example.core.coordinator.NautaPortalGateway
 import com.example.core.coordinator.RetryPolicy
 import com.example.core.logging.InMemoryDiagnosticLogger
@@ -44,6 +48,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -587,6 +592,96 @@ class ConnectionCoordinatorTest {
       assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status)
       assertEquals(AutomationStepStatus.PASSED, state.stepReports[AutomationStepId.QUERY_SESSION]?.status)
       assertFalse(logger.entries.value.any { it.message.contains("secret") })
+    }
+
+  @Test
+  fun `emits alert when SSID cannot be verified due to missing location permission or disabled GPS`() =
+    runTest {
+      var monoNow = 10_000L
+      val logger = InMemoryDiagnosticLogger()
+      val alerts = mutableListOf<CoordinatorAlert>()
+      val uiEvents = mutableListOf<LocationSsidAlertEvent>()
+      val wifi =
+        FakeWifiMonitor(
+          NetworkSnapshot(
+            isWifiConnected = true,
+            targetSsid = "WIFI_ETECSA",
+            ssidState = SsidState.Unknown("Permiso de ubicación requerido"),
+            ssidMatch = SsidMatchResult.UNKNOWN_CURRENT_SSID,
+            hasLocationPermission = false,
+            isLocationServiceEnabled = true,
+          ),
+        )
+      val gateway = FakePortalGateway()
+      val checker = ConnectivityChecker({ internetAvailableResult() }, logger)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+          onAlert = { alerts.add(it) },
+        )
+
+      val collectJob =
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+          coordinator.locationAlertEvents.collect { uiEvents.add(it) }
+        }
+      coordinator.startObserving()
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+
+      // 1. Permission denied triggers UI event on initial blocked snapshot
+      assertEquals(1, uiEvents.size)
+      assertEquals(SsidLocationBlockReason.PERMISSION_DENIED, uiEvents.first().reason)
+
+      // 2. Duplicate identical snapshot does NOT spam alerts
+      wifi.emit(wifi.snapshot.value.copy(updatedAtEpochMs = 2L))
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+      assertEquals(1, uiEvents.size)
+
+      // 3. Explicit checkNow when blocked emits both system alert and UI event
+      coordinator.checkNow()
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+      assertTrue(alerts.any { it.type == CoordinatorAlertType.SSID_LOCATION_REQUIRED })
+      assertEquals(2, uiEvents.size)
+
+      // 4. Permission granted, but location services (GPS) disabled -> new alert for LOCATION_SERVICES_DISABLED
+      wifi.emit(
+        NetworkSnapshot(
+          isWifiConnected = true,
+          targetSsid = "WIFI_ETECSA",
+          ssidState = SsidState.Unknown("Servicios de ubicación desactivados"),
+          ssidMatch = SsidMatchResult.UNKNOWN_CURRENT_SSID,
+          hasLocationPermission = true,
+          isLocationServiceEnabled = false,
+        ),
+      )
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+      assertEquals(3, uiEvents.size)
+      assertEquals(SsidLocationBlockReason.LOCATION_SERVICES_DISABLED, uiEvents.last().reason)
+
+      // 5. Explicit Step 1 manual check while GPS disabled also triggers location alert
+      coordinator.runConfiguredStep(AutomationStepId.CHECK_SSID)
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+      assertEquals(4, uiEvents.size)
+      assertTrue(
+        alerts.count {
+          it.type == CoordinatorAlertType.SSID_LOCATION_REQUIRED &&
+            it.locationBlockReason == SsidLocationBlockReason.LOCATION_SERVICES_DISABLED
+        } >= 1,
+      )
+
+      collectJob.cancel()
     }
 
   private fun internetAvailableResult(): InternetCheckResult.InternetAvailable {

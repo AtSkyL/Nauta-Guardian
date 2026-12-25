@@ -2,6 +2,7 @@ package com.example.core.coordinator
 
 import android.os.SystemClock
 import com.example.android.network.NetworkSnapshot
+import com.example.android.network.SsidLocationBlockReason
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.android.network.WifiMonitor
@@ -27,8 +28,11 @@ import com.example.core.storage.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
@@ -60,6 +64,7 @@ enum class CoordinatorAlertType {
   SESSION_CONNECTED,
   SESSION_EXPIRED_OR_DROPPED,
   RECOVERABLE_ERROR,
+  SSID_LOCATION_REQUIRED,
 }
 
 data class CoordinatorAlert(
@@ -67,6 +72,13 @@ data class CoordinatorAlert(
   val title: String,
   val message: String,
   val timestampEpochMs: Long,
+  val locationBlockReason: SsidLocationBlockReason = SsidLocationBlockReason.NONE,
+)
+
+data class LocationSsidAlertEvent(
+  val reason: SsidLocationBlockReason,
+  val targetSsid: String,
+  val message: String,
 )
 
 data class CoordinatorState(
@@ -174,12 +186,16 @@ class ConnectionCoordinator(
   private val _state = MutableStateFlow(CoordinatorState())
   val state: StateFlow<CoordinatorState> = _state.asStateFlow()
 
+  private val _locationAlertEvents = MutableSharedFlow<LocationSsidAlertEvent>(extraBufferCapacity = 4)
+  val locationAlertEvents: SharedFlow<LocationSsidAlertEvent> = _locationAlertEvents.asSharedFlow()
+
   private var loopJob: Job? = null
   private var observersStarted = false
   private var lastAuthAttemptMonotonicMs: Long? = null
   private var autoRetryHaltedForError = false
   private var lastObservedWifiConnected: Boolean? = null
   private var lastObservedSsidMatch: SsidMatchResult? = null
+  private var lastAlertedLocationBlockReason: SsidLocationBlockReason = SsidLocationBlockReason.NONE
   private var portalQueriedOnceForCurrentConnection = false
 
   fun startObserving() {
@@ -236,6 +252,7 @@ class ConnectionCoordinator(
       connectivityChecker.resetTolerance()
       autoRetryHaltedForError = false
       portalQueriedOnceForCurrentConnection = false
+      lastAlertedLocationBlockReason = SsidLocationBlockReason.NONE
       val updatedSession =
         sessionTracker.markDisconnectedOrExpired(
           clearValidSnapshot = true,
@@ -309,9 +326,24 @@ class ConnectionCoordinator(
           stepReports = blockedSteps,
         )
       }
+      val locationBlockReason = netSnap.ssidLocationBlockReason()
+      if (locationBlockReason != SsidLocationBlockReason.NONE) {
+        if (lastAlertedLocationBlockReason != locationBlockReason) {
+          lastAlertedLocationBlockReason = locationBlockReason
+          maybeNotifyLocationSsidBlocked(
+            netSnap = netSnap,
+            reason = locationBlockReason,
+            forceSystemAlert = _state.value.automationStatus == AutomationStatus.RUNNING,
+            emitUiEvent = true,
+          )
+        }
+      } else {
+        lastAlertedLocationBlockReason = SsidLocationBlockReason.NONE
+      }
       return
     }
 
+    lastAlertedLocationBlockReason = SsidLocationBlockReason.NONE
     val prevConnState = _state.value.connectionState
     val becameEligible =
       prevConnected == false || (prevMatch != null && prevMatch != SsidMatchResult.MATCH)
@@ -353,6 +385,17 @@ class ConnectionCoordinator(
       )
     }
     logger.log("Coordinator", LogSeverity.INFO, "Automatización iniciada por el usuario.")
+    val snap = wifiMonitor.snapshot.value
+    val locationBlock = snap.ssidLocationBlockReason()
+    if (locationBlock != SsidLocationBlockReason.NONE) {
+      lastAlertedLocationBlockReason = locationBlock
+      maybeNotifyLocationSsidBlocked(
+        netSnap = snap,
+        reason = locationBlock,
+        forceSystemAlert = true,
+        emitUiEvent = true,
+      )
+    }
     launchMonitoringLoop()
   }
 
@@ -392,7 +435,7 @@ class ConnectionCoordinator(
         _state.value.automationStatus == AutomationStatus.RUNNING &&
           _state.value.settings.autoReconnectEnabled &&
           !autoRetryHaltedForError
-      evaluateOnce(allowAutoAuth = autoAllowed)
+      evaluateOnce(allowAutoAuth = autoAllowed, forceAlertIfLocationBlocked = true)
     }
   }
 
@@ -406,7 +449,11 @@ class ConnectionCoordinator(
           recoverableErrorReason = null,
         )
       }
-      evaluateOnce(allowAutoAuth = true, forceBypassCooldown = false)
+      evaluateOnce(
+        allowAutoAuth = true,
+        forceBypassCooldown = false,
+        forceAlertIfLocationBlocked = true,
+      )
     }
   }
 
@@ -444,6 +491,7 @@ class ConnectionCoordinator(
   suspend fun evaluateOnce(
     allowAutoAuth: Boolean,
     forceBypassCooldown: Boolean = false,
+    forceAlertIfLocationBlocked: Boolean = false,
   ) {
     if (!cycleMutex.tryLock()) {
       logger.log(
@@ -465,6 +513,15 @@ class ConnectionCoordinator(
       }
       if (netSnap.ssidMatch != SsidMatchResult.MATCH) {
         handleWifiSnapshotUpdate(netSnap)
+        val locationBlock = netSnap.ssidLocationBlockReason()
+        if (forceAlertIfLocationBlocked && locationBlock != SsidLocationBlockReason.NONE) {
+          maybeNotifyLocationSsidBlocked(
+            netSnap = netSnap,
+            reason = locationBlock,
+            forceSystemAlert = true,
+            emitUiEvent = true,
+          )
+        }
         return
       }
 
@@ -988,6 +1045,15 @@ class ConnectionCoordinator(
         )
         if (!netSnap.isWifiConnected || netSnap.ssidMatch != SsidMatchResult.MATCH) {
           handleWifiSnapshotUpdate(netSnap)
+          val locationBlock = netSnap.ssidLocationBlockReason()
+          if (locationBlock != SsidLocationBlockReason.NONE) {
+            maybeNotifyLocationSsidBlocked(
+              netSnap = netSnap,
+              reason = locationBlock,
+              forceSystemAlert = true,
+              emitUiEvent = true,
+            )
+          }
         } else {
           _state.update { current ->
             current.copy(
@@ -1076,6 +1142,15 @@ class ConnectionCoordinator(
           val detail = "Bloqueado por guardia de seguridad: $reason"
           logger.log("PasoConfig", LogSeverity.WARNING, "Paso 4 bloqueado: $reason")
           setStepStatus(stepId, AutomationStepStatus.BLOCKED, detail)
+          val locationBlock = snap.ssidLocationBlockReason()
+          if (locationBlock != SsidLocationBlockReason.NONE) {
+            maybeNotifyLocationSsidBlocked(
+              netSnap = snap,
+              reason = locationBlock,
+              forceSystemAlert = true,
+              emitUiEvent = true,
+            )
+          }
           return _state.value.stepReports[stepId]!!
         }
 
@@ -1839,7 +1914,12 @@ class ConnectionCoordinator(
     }
   }
 
-  private fun emitAlert(type: CoordinatorAlertType, title: String, message: String) {
+  private fun emitAlert(
+    type: CoordinatorAlertType,
+    title: String,
+    message: String,
+    locationBlockReason: SsidLocationBlockReason = SsidLocationBlockReason.NONE,
+  ) {
     if (_state.value.settings.notificationsEnabled) {
       onAlert(
         CoordinatorAlert(
@@ -1847,6 +1927,43 @@ class ConnectionCoordinator(
           title = title,
           message = message,
           timestampEpochMs = wallClockMs(),
+          locationBlockReason = locationBlockReason,
+        ),
+      )
+    }
+  }
+
+  private fun maybeNotifyLocationSsidBlocked(
+    netSnap: NetworkSnapshot,
+    reason: SsidLocationBlockReason,
+    forceSystemAlert: Boolean,
+    emitUiEvent: Boolean,
+  ) {
+    if (reason == SsidLocationBlockReason.NONE) return
+    val target = netSnap.targetSsid.ifBlank { "(sin objetivo)" }
+    val msg =
+      when (reason) {
+        SsidLocationBlockReason.PERMISSION_DENIED ->
+          "No se puede verificar el SSID '$target' porque falta el permiso de ubicación precisa en Android."
+        SsidLocationBlockReason.LOCATION_SERVICES_DISABLED ->
+          "No se puede verificar el SSID '$target' porque los Servicios de ubicación (GPS) están desactivados."
+        SsidLocationBlockReason.NONE -> return
+      }
+    logger.log("LocationGuard", LogSeverity.WARNING, msg)
+    if (forceSystemAlert) {
+      emitAlert(
+        type = CoordinatorAlertType.SSID_LOCATION_REQUIRED,
+        title = "No se puede verificar el SSID",
+        message = msg,
+        locationBlockReason = reason,
+      )
+    }
+    if (emitUiEvent) {
+      _locationAlertEvents.tryEmit(
+        LocationSsidAlertEvent(
+          reason = reason,
+          targetSsid = target,
+          message = msg,
         ),
       )
     }

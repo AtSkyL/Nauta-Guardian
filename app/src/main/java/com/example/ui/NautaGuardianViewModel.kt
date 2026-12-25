@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.NautaGuardianAppContainer
 import com.example.NautaGuardianApplication
 import com.example.android.network.NetworkSnapshot
+import com.example.android.network.SsidLocationBlockReason
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.android.network.SsidUtils
@@ -21,8 +22,11 @@ import com.example.core.coordinator.AutomationStepId
 import com.example.core.coordinator.AutomationStepReport
 import com.example.core.coordinator.AutomationStepStatus
 import com.example.core.coordinator.ConnectionCoordinator
+import com.example.core.coordinator.CoordinatorAlert
+import com.example.core.coordinator.CoordinatorAlertType
 import com.example.core.coordinator.CoordinatorState
 import com.example.core.coordinator.GuardianConnectionState
+import com.example.core.coordinator.LocationSsidAlertEvent
 import com.example.core.coordinator.defaultAutomationStepReports
 import com.example.core.logging.DiagnosticLogger
 import com.example.core.logging.LogSeverity
@@ -39,11 +43,14 @@ import com.example.core.security.CredentialSaveResult
 import com.example.core.storage.GuardianSettings
 import com.example.core.update.UpdateUiState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -123,6 +130,10 @@ class NautaGuardianViewModel(
   private val nautaClient = container.nautaClient
   private val notifier: GuardianNotifier = container.notifier
   private val updateManager = container.updateManager
+
+  private val manualLocationAlerts = MutableSharedFlow<LocationSsidAlertEvent>(extraBufferCapacity = 4)
+  val locationAlertEvents: Flow<LocationSsidAlertEvent> =
+    merge(coordinator.locationAlertEvents, manualLocationAlerts)
 
   private val internalState =
     MutableStateFlow(
@@ -503,6 +514,42 @@ class NautaGuardianViewModel(
       if (match == SsidMatchResult.MATCH) LogSeverity.SUCCESS else LogSeverity.WARNING,
       "Verificación manual SSID objetivo='${target.ifEmpty { "(vacío)" }}': $match (actual=${netSnap.ssidState}).",
     )
+    if (netSnap.isWifiConnected && match == SsidMatchResult.UNKNOWN_CURRENT_SSID) {
+      val reason =
+        when {
+          !netSnap.hasLocationPermission -> SsidLocationBlockReason.PERMISSION_DENIED
+          !netSnap.isLocationServiceEnabled -> SsidLocationBlockReason.LOCATION_SERVICES_DISABLED
+          else -> SsidLocationBlockReason.NONE
+        }
+      if (reason != SsidLocationBlockReason.NONE) {
+        val msg =
+          when (reason) {
+            SsidLocationBlockReason.PERMISSION_DENIED ->
+              "No se puede verificar el SSID porque falta el permiso de ubicación precisa en Android."
+            SsidLocationBlockReason.LOCATION_SERVICES_DISABLED ->
+              "No se puede verificar el SSID porque los Servicios de ubicación (GPS) están desactivados."
+            SsidLocationBlockReason.NONE -> ""
+          }
+        manualLocationAlerts.tryEmit(
+          LocationSsidAlertEvent(
+            reason = reason,
+            targetSsid = target.ifEmpty { netSnap.targetSsid },
+            message = msg,
+          ),
+        )
+        if (coordinator.state.value.settings.notificationsEnabled) {
+          notifier.postAlert(
+            CoordinatorAlert(
+              type = CoordinatorAlertType.SSID_LOCATION_REQUIRED,
+              title = "No se puede verificar el SSID",
+              message = msg,
+              timestampEpochMs = System.currentTimeMillis(),
+              locationBlockReason = reason,
+            ),
+          )
+        }
+      }
+    }
   }
 
   fun updateCustomDnsInput(value: String) {

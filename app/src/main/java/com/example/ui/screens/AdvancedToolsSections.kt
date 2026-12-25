@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.VerifiedUser
@@ -35,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.android.network.SsidLocationBlockReason
 import com.example.android.network.SsidMatchResult
 import com.example.android.network.SsidState
 import com.example.core.connectivity.InternetCheckResult
@@ -187,9 +189,12 @@ fun ManualSsidCheckCard(
   onManualSsidChanged: (String) -> Unit,
   onVerifyManualSsid: () -> Unit,
   onRequestLocationPermission: () -> Unit,
+  onOpenLocationSettings: () -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
 ) {
   val net = uiState.networkSnapshot
   val matchResult = uiState.manualSsidComparison
+  val locationBlockReason = net.ssidLocationBlockReason()
   val (matchLabel, matchTone) =
     when (matchResult) {
       SsidMatchResult.MATCH -> "COINCIDE" to BadgeTone.SUCCESS
@@ -204,6 +209,66 @@ fun ManualSsidCheckCard(
     icon = Icons.Outlined.WifiFind,
     headerTrailing = { StatusPill(label = matchLabel, tone = matchTone) },
   ) {
+    if (!net.hasLocationPermission || !net.isLocationServiceEnabled) {
+      Surface(
+        color = NautaTheme.diagnostic.warningContainer,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth().testTag("advanced_location_alert_banner"),
+      ) {
+        Column(
+          modifier = Modifier.padding(10.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+              imageVector = Icons.Outlined.LocationOn,
+              contentDescription = null,
+              tint = NautaTheme.diagnostic.warning,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text =
+                when (locationBlockReason) {
+                  SsidLocationBlockReason.PERMISSION_DENIED ->
+                    "No se puede verificar el SSID: falta permiso de ubicación"
+                  SsidLocationBlockReason.LOCATION_SERVICES_DISABLED ->
+                    "No se puede verificar el SSID: ubicación (GPS) apagada"
+                  SsidLocationBlockReason.NONE ->
+                    if (!net.hasLocationPermission) "Permiso de ubicación requerido para leer el SSID"
+                    else "Servicios de ubicación desactivados para leer el SSID"
+                },
+              style = MaterialTheme.typography.labelLarge,
+              color = NautaTheme.diagnostic.warning,
+            )
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!net.hasLocationPermission) {
+              OutlinedButton(
+                onClick = onRequestLocationPermission,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Conceder permiso")
+              }
+              OutlinedButton(
+                onClick = onOpenAppSettings,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Ajustes")
+              }
+            } else {
+              OutlinedButton(
+                onClick = onOpenLocationSettings,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Text("Activar ubicación")
+              }
+            }
+          }
+        }
+      }
+    }
+
     OutlinedTextField(
       value = uiState.manualSsidInput,
       onValueChange = onManualSsidChanged,
@@ -213,27 +278,14 @@ fun ManualSsidCheckCard(
       modifier = Modifier.fillMaxWidth().testTag("manual_ssid_input"),
     )
 
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Button(
+      onClick = onVerifyManualSsid,
+      modifier =
+        Modifier.fillMaxWidth()
+          .minimumInteractiveComponentSize()
+          .testTag("verify_manual_ssid_button"),
     ) {
-      Button(
-        onClick = onVerifyManualSsid,
-        modifier =
-          Modifier.weight(1f)
-            .minimumInteractiveComponentSize()
-            .testTag("verify_manual_ssid_button"),
-      ) {
-        Text("Verificar SSID Wi-Fi")
-      }
-      if (!net.hasLocationPermission) {
-        OutlinedButton(
-          onClick = onRequestLocationPermission,
-          modifier = Modifier.minimumInteractiveComponentSize(),
-        ) {
-          Text("Ubicación")
-        }
-      }
+      Text("Verificar SSID Wi-Fi")
     }
 
     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))

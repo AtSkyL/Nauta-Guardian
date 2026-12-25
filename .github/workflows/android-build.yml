@@ -63,7 +63,7 @@ jobs:
           keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
 
       - name: Run unit tests and build Debug APK
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace
+        run: bash .github/scripts/run-gradle-with-retry.sh gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace
 
       - name: Upload Debug APK artifact
         if: success()
@@ -151,7 +151,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD || secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          gradle :app:assembleRelease --stacktrace
+          bash .github/scripts/run-gradle-with-retry.sh gradle :app:assembleRelease --stacktrace
 
       - name: Verify Release APK signature, applicationId, versionCode, and compute SHA-256
         env:

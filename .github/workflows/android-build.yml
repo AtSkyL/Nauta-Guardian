@@ -284,16 +284,54 @@ jobs:
 
           # Verify monotonic versionCode increase against previous published GitHub Release
           PREV_TAG=""
-          LATEST_META_URL=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.assets[] | select(.name == "update.json") | .browser_download_url' 2>/dev/null || true)
-          if [ -n "$LATEST_META_URL" ]; then
-            PREV_TAG=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
-            PREV_VERSION_CODE=$(curl -fsSL "$LATEST_META_URL" | python3 -c "import json,sys; print(json.load(sys.stdin).get('versionCode', 0))")
+          HAS_PREV_UPDATE_JSON="false"
+          LATEST_RELEASE_JSON=$(mktemp)
+          if gh api "repos/${{ github.repository }}/releases/latest" > "$LATEST_RELEASE_JSON" 2>/dev/null; then
+            PREV_TAG=$(python3 - "$LATEST_RELEASE_JSON" <<'PY' || true
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          if isinstance(data, dict):
+              print(data.get("tag_name") or "")
+          PY
+            )
+            HAS_PREV_UPDATE_JSON=$(python3 - "$LATEST_RELEASE_JSON" <<'PY' || echo "false"
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assets = data.get("assets") if isinstance(data, dict) else None
+          found = isinstance(assets, list) and any(
+              isinstance(a, dict) and a.get("name") == "update.json" for a in assets
+          )
+          print("true" if found else "false")
+          PY
+            )
+          fi
+          rm -f "$LATEST_RELEASE_JSON"
+
+          if [ -n "$PREV_TAG" ] && [ "$HAS_PREV_UPDATE_JSON" = "true" ]; then
+            PREV_META_DIR=$(mktemp -d)
+            if ! gh release download "$PREV_TAG" --pattern "update.json" --dir "$PREV_META_DIR"; then
+              rm -rf "$PREV_META_DIR"
+              echo "::error::Failed to download update.json from previous release '$PREV_TAG'."
+              exit 1
+            fi
+            PREV_VERSION_CODE=$(python3 - "$PREV_META_DIR/update.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              val = json.load(f).get("versionCode", 0)
+          if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+              raise SystemExit(f"Invalid versionCode in previous update.json: {val!r}")
+          print(val)
+          PY
+            )
+            rm -rf "$PREV_META_DIR"
             echo "Previous published release: $PREV_TAG (versionCode=$PREV_VERSION_CODE)"
             if [ "$APK_VERSION_CODE" -le "$PREV_VERSION_CODE" ]; then
               echo "::error::versionCode ($APK_VERSION_CODE) must be strictly greater than previous release ($PREV_VERSION_CODE)."
               exit 1
             fi
-          else
+          elif [ -z "$PREV_TAG" ]; then
             PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
           fi
 

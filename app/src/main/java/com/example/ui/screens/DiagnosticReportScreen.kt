@@ -34,7 +34,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.core.logging.LogSeverity
+import com.example.core.update.UpdateStatus
 import com.example.ui.NautaGuardianUiState
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill
@@ -83,6 +85,46 @@ fun DiagnosticReportScreen(
       TelemetryKeyValueRow(
         label = "Seguridad de logs",
         value = "Usuario, contraseña, cookies y tokens redactados automáticamente",
+      )
+      TelemetryKeyValueRow(
+        label = "Versión instalada",
+        value = "${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+      )
+      TelemetryKeyValueRow(
+        label = "URL del portal",
+        value = uiState.coordinatorState.settings.portalEntryUrl,
+      )
+      TelemetryKeyValueRow(
+        label = "Batería / Doze",
+        value =
+          if (uiState.isIgnoringBatteryOptimizations) {
+            "Sin restricciones (exenta)"
+          } else {
+            "Optimización activa"
+          },
+      )
+      val updateSummary =
+        when (val st = uiState.updateState.status) {
+          UpdateStatus.Idle -> "Sin comprobar"
+          UpdateStatus.Checking -> "Comprobando…"
+          is UpdateStatus.UpToDate -> "Actualizada (${st.installedVersionName})"
+          is UpdateStatus.UpdateAvailable -> "Disponible ${st.info.versionName}"
+          is UpdateStatus.Downloading -> "Descargando ${st.info.versionName}…"
+          is UpdateStatus.Verifying -> "Verificando ${st.info.versionName}…"
+          is UpdateStatus.PermissionRequired -> "Permiso requerido para instalar ${st.info.versionName}"
+          is UpdateStatus.ReadyToInstall -> "Lista para instalar ${st.info.versionName}"
+          is UpdateStatus.InstallCancelled -> "Instalación cancelada (${st.info.versionName})"
+          is UpdateStatus.Error -> "Error: ${st.message}"
+        }
+      TelemetryKeyValueRow(
+        label = "Actualización GitHub",
+        value = updateSummary,
+        valueColor =
+          if (uiState.updateState.status is UpdateStatus.Error) {
+            NautaTheme.diagnostic.error
+          } else {
+            MaterialTheme.colorScheme.onSurface
+          },
       )
       uiState.coordinatorState.recoverableErrorReason?.let { err ->
         TelemetryKeyValueRow(

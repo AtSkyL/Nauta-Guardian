@@ -100,19 +100,22 @@ class KtorGitHubReleaseRepository(
         "Tiempo de espera agotado al conectar con GitHub.",
       )
     } catch (e: SSLException) {
-      logger.log(TAG, LogSeverity.ERROR, "Error TLS al conectar con GitHub: ${e.javaClass.simpleName}")
+      val detail = formatThrowable(e)
+      logger.log(TAG, LogSeverity.ERROR, "Error TLS al conectar con GitHub: $detail")
       ReleaseFetchResult.NetworkError(
-        "No se pudo verificar la conexión segura TLS con GitHub.",
+        "No se pudo verificar la conexión segura TLS con GitHub ($detail).",
       )
     } catch (e: IOException) {
-      logger.log(TAG, LogSeverity.WARNING, "Error de red al consultar GitHub: ${e.javaClass.simpleName}")
+      val detail = formatThrowable(e)
+      logger.log(TAG, LogSeverity.WARNING, "Error de red al consultar GitHub: $detail")
       ReleaseFetchResult.NetworkError(
-        "No se pudo conectar con GitHub. Comprueba tu conexión a Internet.",
+        "No se pudo conectar con GitHub ($detail). Comprueba tu conexión a Internet.",
       )
     } catch (e: Exception) {
-      logger.log(TAG, LogSeverity.ERROR, "Fallo inesperado consultando GitHub: ${e.javaClass.simpleName}")
+      val detail = formatThrowable(e)
+      logger.log(TAG, LogSeverity.ERROR, "Fallo inesperado consultando GitHub: $detail")
       ReleaseFetchResult.InvalidMetadata(
-        "No se pudo procesar la respuesta de GitHub.",
+        "No se pudo procesar la respuesta de GitHub ($detail).",
       )
     }
   }
@@ -122,10 +125,18 @@ class KtorGitHubReleaseRepository(
     config: UpdateConfig,
   ): ReleaseFetchResult {
     val releaseObj =
-      runCatching { JSONObject(releaseJsonText) }.getOrNull()
-        ?: return ReleaseFetchResult.InvalidMetadata("La respuesta de GitHub Release no es un JSON válido.")
+      runCatching { JSONObject(releaseJsonText) }.getOrElse { err ->
+        val detail = formatThrowable(err)
+        logger.log(TAG, LogSeverity.ERROR, "Respuesta de GitHub Release no es JSON válido: $detail")
+        return ReleaseFetchResult.InvalidMetadata("La respuesta de GitHub Release no es un JSON válido ($detail).")
+      }
 
     if (releaseObj.optBoolean("draft", false) || releaseObj.optBoolean("prerelease", false)) {
+      logger.log(
+        TAG,
+        LogSeverity.INFO,
+        "Última release marcada como draft/prerelease; sin release estable publicada.",
+      )
       return ReleaseFetchResult.NoReleasePublished("No hay ninguna release estable publicada.")
     }
 
@@ -133,17 +144,27 @@ class KtorGitHubReleaseRepository(
     val releaseHtmlUrl = releaseObj.optString("html_url", "").trim().takeIf { isValidHttpsUrl(it) }
     val releaseBody = releaseObj.optString("body", "").trim()
     val assets = releaseObj.optJSONArray("assets") ?: JSONArray()
+    val assetNames =
+      (0 until assets.length()).mapNotNull { idx ->
+        assets.optJSONObject(idx)?.optString("name", "")?.trim()?.takeIf { it.isNotEmpty() }
+      }
 
     val updateAsset = findAssetByName(assets, UPDATE_METADATA_ASSET_NAME)
-      ?: return ReleaseFetchResult.InvalidMetadata(
-        "La release '$releaseTag' no incluye el archivo $UPDATE_METADATA_ASSET_NAME.",
-      )
+    if (updateAsset == null) {
+      val msg =
+        "La release '$releaseTag' no incluye el archivo $UPDATE_METADATA_ASSET_NAME (assets=[${assetNames.joinToString()}])."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
+    }
 
     val metadataUrl = updateAsset.downloadUrl
     if (!isValidHttpsUrl(metadataUrl)) {
-      return ReleaseFetchResult.InvalidMetadata("La URL de $UPDATE_METADATA_ASSET_NAME no usa HTTPS válido.")
+      val msg = "La URL de $UPDATE_METADATA_ASSET_NAME no usa HTTPS válido."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
     }
 
+    logger.log(TAG, LogSeverity.INFO, "Descargando $UPDATE_METADATA_ASSET_NAME de la release '$releaseTag'…")
     val metadataResp =
       httpClient.get(metadataUrl) {
         header(HttpHeaders.Accept, "application/json")
@@ -151,16 +172,21 @@ class KtorGitHubReleaseRepository(
       }
 
     if (metadataResp.status.value != 200) {
+      val msg = "No se pudo descargar $UPDATE_METADATA_ASSET_NAME (HTTP ${metadataResp.status.value})."
+      logger.log(TAG, LogSeverity.ERROR, msg)
       return ReleaseFetchResult.HttpError(
         statusCode = metadataResp.status.value,
-        message = "No se pudo descargar $UPDATE_METADATA_ASSET_NAME (HTTP ${metadataResp.status.value}).",
+        message = msg,
       )
     }
 
     val metadataText = runCatching { metadataResp.bodyAsText() }.getOrDefault("")
     val metaObj =
-      runCatching { JSONObject(metadataText) }.getOrNull()
-        ?: return ReleaseFetchResult.InvalidMetadata("El archivo $UPDATE_METADATA_ASSET_NAME no contiene JSON válido.")
+      runCatching { JSONObject(metadataText) }.getOrElse { err ->
+        val detail = formatThrowable(err)
+        logger.log(TAG, LogSeverity.ERROR, "$UPDATE_METADATA_ASSET_NAME no contiene JSON válido: $detail")
+        return ReleaseFetchResult.InvalidMetadata("El archivo $UPDATE_METADATA_ASSET_NAME no contiene JSON válido ($detail).")
+      }
 
     val versionCode = metaObj.optLong("versionCode", -1L)
     val versionName = metaObj.optString("versionName", "").trim()
@@ -170,30 +196,36 @@ class KtorGitHubReleaseRepository(
     val mandatory = metaObj.optBoolean("mandatory", false)
 
     if (versionCode <= 0L || versionName.isBlank()) {
-      return ReleaseFetchResult.InvalidMetadata(
-        "Metadatos de actualización incompletos (versionCode/versionName inválidos).",
-      )
+      val msg =
+        "Metadatos de actualización incompletos (versionCode=$versionCode, versionName='$versionName')."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
     }
 
     if (!isSafeApkFileName(apkName)) {
-      return ReleaseFetchResult.InvalidMetadata(
-        "Nombre de archivo APK inválido en $UPDATE_METADATA_ASSET_NAME.",
-      )
+      val msg = "Nombre de archivo APK inválido en $UPDATE_METADATA_ASSET_NAME: '$apkName'."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
     }
 
     if (!SHA256_REGEX.matches(sha256)) {
-      return ReleaseFetchResult.InvalidMetadata(
-        "El hash SHA-256 publicado en $UPDATE_METADATA_ASSET_NAME no tiene un formato válido.",
-      )
+      val msg = "El hash SHA-256 publicado en $UPDATE_METADATA_ASSET_NAME no tiene un formato válido."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
     }
 
     val apkAsset = findAssetByName(assets, apkName)
-      ?: return ReleaseFetchResult.InvalidMetadata(
-        "La release '$releaseTag' no adjunta el archivo '$apkName'.",
-      )
+    if (apkAsset == null) {
+      val msg =
+        "La release '$releaseTag' no adjunta el archivo '$apkName' (assets=[${assetNames.joinToString()}])."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
+    }
 
     if (!isValidHttpsUrl(apkAsset.downloadUrl)) {
-      return ReleaseFetchResult.InvalidMetadata("La URL de descarga del APK no usa HTTPS válido.")
+      val msg = "La URL de descarga del APK no usa HTTPS válido."
+      logger.log(TAG, LogSeverity.ERROR, msg)
+      return ReleaseFetchResult.InvalidMetadata(msg)
     }
 
     val info =
@@ -213,9 +245,14 @@ class KtorGitHubReleaseRepository(
     logger.log(
       TAG,
       LogSeverity.SUCCESS,
-      "Release '$releaseTag' consultada: versionCode=${info.versionCode}, versionName=${info.versionName}.",
+      "Release '$releaseTag' consultada: versionCode=${info.versionCode}, versionName=${info.versionName}, size=${info.apkSizeBytes ?: -1}.",
     )
     return ReleaseFetchResult.Success(info)
+  }
+
+  private fun formatThrowable(t: Throwable): String {
+    val msg = t.message?.replace('\n', ' ')?.trim()?.take(140)
+    return if (msg.isNullOrBlank()) t.javaClass.simpleName else "${t.javaClass.simpleName}: $msg"
   }
 
   private data class ReleaseAsset(

@@ -1037,9 +1037,9 @@ class NautaClient(
         }.getOrNull())
         ?.trim()
     if (logoutEndpoint.isNullOrEmpty() || !logoutEndpoint.startsWith("https://", ignoreCase = true)) {
-      return NautaLogoutResult.Unavailable(
-        "No se pudo determinar una URL HTTPS válida de LogoutServlet.",
-      )
+      val msg = "No se pudo determinar una URL HTTPS válida de LogoutServlet."
+      logger.log("NautaClient", LogSeverity.WARNING, "$msg (base='$basePortalUrl')")
+      return NautaLogoutResult.Unavailable(msg)
     }
 
     val captured = activeSession?.capturedFields.orEmpty()
@@ -1074,9 +1074,10 @@ class NautaClient(
     }
 
     if (params.isEmpty() && existingKeys.isEmpty()) {
-      return NautaLogoutResult.Unavailable(
-        "No hay datos de sesión en memoria (ATTRIBUTE_UUID / CSRFHW / cookies) para cerrar la sesión en el portal.",
-      )
+      val msg =
+        "No hay datos de sesión en memoria (ATTRIBUTE_UUID / CSRFHW / cookies) para cerrar la sesión en el portal."
+      logger.log("NautaClient", LogSeverity.WARNING, msg)
+      return NautaLogoutResult.Unavailable(msg)
     }
 
     val sensitiveValues =
@@ -1130,14 +1131,33 @@ class NautaClient(
       NautaLogoutResult.TlsError(e.message ?: "Certificado no confiable")
     } catch (e: SSLException) {
       if (isTransientSocketClosureSsl(e)) {
+        logger.log(
+          "NautaClient",
+          LogSeverity.WARNING,
+          "Cierre transitorio TLS cerrando sesión: ${e.javaClass.simpleName}: ${e.message ?: "connection closed"}",
+        )
         NautaLogoutResult.NetworkError("SSLException", e.message ?: "connection closed")
       } else {
+        logger.log(
+          "NautaClient",
+          LogSeverity.ERROR,
+          "Error TLS cerrando sesión: ${e.javaClass.simpleName}: ${e.message ?: "Error TLS"}",
+        )
         NautaLogoutResult.TlsError(e.message ?: "Error TLS")
       }
     } catch (e: IOException) {
-      logger.log("NautaClient", LogSeverity.ERROR, "Error de red cerrando sesión: ${e.javaClass.simpleName}")
+      logger.log(
+        "NautaClient",
+        LogSeverity.ERROR,
+        "Error de red cerrando sesión: ${e.javaClass.simpleName}: ${e.message ?: "Error de red"}",
+      )
       NautaLogoutResult.NetworkError(e.javaClass.simpleName, e.message ?: "Error de red")
     } catch (e: Exception) {
+      logger.log(
+        "NautaClient",
+        LogSeverity.ERROR,
+        "Error inesperado cerrando sesión: ${e.javaClass.simpleName}: ${e.message ?: "Error inesperado"}",
+      )
       NautaLogoutResult.NetworkError(e.javaClass.simpleName, e.message ?: "Error inesperado")
     } finally {
       sensitiveValues.forEach { logger.unregisterSecret(it) }

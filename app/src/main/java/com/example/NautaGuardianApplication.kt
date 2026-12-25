@@ -93,7 +93,7 @@ class NautaGuardianAppContainer(
   val apkDownloader: ApkDownloader =
     KtorApkDownloader(internetEngine, logger)
   val apkVerifier: ApkVerifier =
-    UpdateApkVerifier(AndroidApkInspector(application), logger)
+    UpdateApkVerifier(AndroidApkInspector(application, logger), logger)
   val apkInstaller: ApkInstaller =
     AndroidApkInstaller(application, logger)
   val accessibilityChecker: AccessibilityServiceStatusChecker =

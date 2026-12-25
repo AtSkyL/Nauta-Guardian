@@ -1848,6 +1848,7 @@ class ConnectionCoordinator(
   suspend fun logoutSession(usernameOverride: String? = null): NautaLogoutResult {
     if (!cycleMutex.tryLock()) {
       val busy = NautaLogoutResult.Unavailable("Hay otra operación de red en curso; espera un momento.")
+      logger.log("Coordinator", LogSeverity.WARNING, "Cierre de sesión omitido: ${busy.reason}")
       _state.update { it.copy(lastLogoutResult = busy) }
       return busy
     }
@@ -1899,6 +1900,7 @@ class ConnectionCoordinator(
           }
         }
         is NautaLogoutResult.Unavailable -> {
+          logger.log("Coordinator", LogSeverity.WARNING, "Cierre de sesión no completado: ${result.reason}")
           _state.update {
             it.copy(
               lastLogoutResult = result,
@@ -1907,6 +1909,7 @@ class ConnectionCoordinator(
           }
         }
         is NautaLogoutResult.TlsError -> {
+          logger.log("Coordinator", LogSeverity.ERROR, "Error TLS en cierre de sesión: ${result.reason}")
           _state.update {
             it.copy(
               lastLogoutResult = result,
@@ -1915,6 +1918,11 @@ class ConnectionCoordinator(
           }
         }
         is NautaLogoutResult.NetworkError -> {
+          logger.log(
+            "Coordinator",
+            LogSeverity.ERROR,
+            "Error de red en cierre de sesión (${result.causeType}): ${result.message}",
+          )
           _state.update {
             it.copy(
               lastLogoutResult = result,

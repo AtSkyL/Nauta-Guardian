@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.android.network.SsidLocationBlockReason
+import com.example.core.logging.LogSeverity
 import com.example.ui.GuardianTab
 import com.example.ui.NautaGuardianViewModel
 import com.example.ui.screens.DashboardScreen
@@ -134,15 +135,31 @@ fun NautaGuardianApp(
   }
 
   val openLocationSettings = {
+    viewModel.logSystemActionEvent(
+      "SystemUI",
+      LogSeverity.INFO,
+      "Abriendo ajustes de Ubicación del sistema.",
+    )
     runCatching {
       context.startActivity(
         Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }.onFailure { err ->
+      viewModel.logSystemActionEvent(
+        "SystemUI",
+        LogSeverity.ERROR,
+        "No se pudieron abrir los ajustes de Ubicación: ${err.javaClass.simpleName}: ${err.message}",
       )
     }
     Unit
   }
 
   val openAppPermissionSettings = {
+    viewModel.logSystemActionEvent(
+      "SystemUI",
+      LogSeverity.INFO,
+      "Abriendo detalles y permisos de la app en Ajustes.",
+    )
     runCatching {
       context.startActivity(
         Intent(
@@ -150,17 +167,33 @@ fun NautaGuardianApp(
           Uri.fromParts("package", context.packageName, null),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
       )
+    }.onFailure { err ->
+      viewModel.logSystemActionEvent(
+        "SystemUI",
+        LogSeverity.ERROR,
+        "No se pudieron abrir los detalles de la app: ${err.javaClass.simpleName}: ${err.message}",
+      )
     }
     Unit
   }
 
   val openBatteryOptimizationSettings = {
+    viewModel.logSystemActionEvent(
+      "Battery",
+      LogSeverity.INFO,
+      "Abriendo ajustes de optimización de batería del sistema.",
+    )
     runCatching {
       context.startActivity(
         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
       )
-    }.onFailure {
+    }.onFailure { err ->
+      viewModel.logSystemActionEvent(
+        "Battery",
+        LogSeverity.WARNING,
+        "No se abrió pantalla de batería (${err.javaClass.simpleName}: ${err.message}); abriendo detalles de la app.",
+      )
       openAppPermissionSettings()
     }
     Unit
@@ -189,10 +222,23 @@ fun NautaGuardianApp(
     }
 
   val openUnknownSourcesSettings = {
+    viewModel.logSystemActionEvent(
+      "Update",
+      LogSeverity.INFO,
+      "Abriendo ajustes de instalación de orígenes desconocidos.",
+    )
     runCatching {
       unknownSourcesLauncher.launch(viewModel.createUnknownSourcesSettingsIntent())
-    }.onFailure {
-      viewModel.onInstallLaunchFailed("No se pudieron abrir los ajustes de origen de instalación.")
+    }.onFailure { err ->
+      val detail = "${err.javaClass.simpleName}: ${err.message ?: "sin detalle"}"
+      viewModel.logSystemActionEvent(
+        "Update",
+        LogSeverity.ERROR,
+        "Fallo al abrir ajustes de orígenes desconocidos ($detail).",
+      )
+      viewModel.onInstallLaunchFailed(
+        "No se pudieron abrir los ajustes de origen de instalación ($detail).",
+      )
     }
     Unit
   }
@@ -201,18 +247,35 @@ fun NautaGuardianApp(
     viewModel.requestUpdateInstall { installIntent ->
       runCatching {
         apkInstallLauncher.launch(installIntent)
-      }.onFailure {
+      }.onFailure { err ->
+        val detail = "${err.javaClass.simpleName}: ${err.message ?: "sin detalle"}"
+        viewModel.logSystemActionEvent(
+          "Update",
+          LogSeverity.ERROR,
+          "Fallo al lanzar instalador de APK ($detail).",
+        )
         viewModel.onInstallLaunchFailed(
-          "No se encontró un instalador de paquetes compatible en este dispositivo.",
+          "No se encontró un instalador de paquetes compatible en este dispositivo ($detail).",
         )
       }
     }
   }
 
   val openAccessibilitySettings = {
+    viewModel.logSystemActionEvent(
+      "Update",
+      LogSeverity.INFO,
+      "Abriendo ajustes de Accesibilidad.",
+    )
     runCatching {
       context.startActivity(
         viewModel.createAccessibilitySettingsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+      )
+    }.onFailure { err ->
+      viewModel.logSystemActionEvent(
+        "Update",
+        LogSeverity.ERROR,
+        "No se pudieron abrir los ajustes de Accesibilidad: ${err.javaClass.simpleName}: ${err.message}",
       )
     }
     Unit

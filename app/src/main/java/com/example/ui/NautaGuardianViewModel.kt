@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.NautaGuardianAppContainer
 import com.example.NautaGuardianApplication
 import com.example.android.network.NetworkSnapshot
@@ -44,6 +45,7 @@ import com.example.core.nauta.SessionQueryResult
 import com.example.core.nauta.SessionTracker
 import com.example.core.security.CredentialSaveResult
 import com.example.core.storage.GuardianSettings
+import com.example.core.update.UpdateStatus
 import com.example.core.update.UpdateUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -281,12 +283,14 @@ class NautaGuardianViewModel(
   fun saveTargetSsid() {
     val clean = internalState.value.targetSsidDraft.trim()
     if (clean.isEmpty()) {
+      val msg = "El SSID objetivo no puede estar vacío."
       internalState.update {
         it.copy(
-          settingsFeedbackMessage = "El SSID objetivo no puede estar vacío.",
+          settingsFeedbackMessage = msg,
           settingsFeedbackIsError = true,
         )
       }
+      logger.log("SettingsStore", LogSeverity.WARNING, "Validación fallida de SSID objetivo: $msg")
       return
     }
     viewModelScope.launch {
@@ -313,6 +317,11 @@ class NautaGuardianViewModel(
         settingsFeedbackMessage = null,
       )
     }
+    logger.log(
+      "SettingsStore",
+      LogSeverity.INFO,
+      "Borrador de URL del portal restablecido a '${NautaClientConfig.DEFAULT_PORTAL_URL}'.",
+    )
   }
 
   fun savePortalEntryUrl() {
@@ -323,13 +332,18 @@ class NautaGuardianViewModel(
       !uri.scheme.equals("https", ignoreCase = true) ||
       uri.host.isNullOrBlank()
     ) {
+      val msg = "La URL del portal debe ser HTTPS válida (ej. ${NautaClientConfig.DEFAULT_PORTAL_URL})."
       internalState.update {
         it.copy(
-          settingsFeedbackMessage =
-            "La URL del portal debe ser HTTPS válida (ej. ${NautaClientConfig.DEFAULT_PORTAL_URL}).",
+          settingsFeedbackMessage = msg,
           settingsFeedbackIsError = true,
         )
       }
+      logger.log(
+        "SettingsStore",
+        LogSeverity.WARNING,
+        "Validación fallida de URL del portal ('$clean'): debe ser HTTPS válida.",
+      )
       return
     }
     viewModelScope.launch {
@@ -497,16 +511,38 @@ class NautaGuardianViewModel(
   fun refreshNetworkState() {
     networkInspector.refreshSnapshot("Verificación manual de estado de red")
     updateManager.refreshLocalStatus()
+    val previousBatteryExemption = internalState.value.isIgnoringBatteryOptimizations
+    val currentBatteryExemption = checkIgnoringBatteryOptimizations(getApplication())
+    if (previousBatteryExemption != currentBatteryExemption) {
+      logger.log(
+        "Battery",
+        if (currentBatteryExemption) LogSeverity.SUCCESS else LogSeverity.WARNING,
+        if (currentBatteryExemption) {
+          "Optimización de batería desactivada (exención Doze activa para la app)."
+        } else {
+          "Optimización de batería activa (Doze puede restringir comprobaciones en segundo plano)."
+        },
+      )
+    }
     internalState.update {
       it.copy(
         hasNotificationPermission = notifier.hasNotificationPermission(),
-        isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations(getApplication()),
+        isIgnoringBatteryOptimizations = currentBatteryExemption,
       )
     }
   }
 
+  fun logSystemActionEvent(tag: String, severity: LogSeverity, message: String) {
+    logger.log(tag, severity, message)
+  }
+
   fun logoutSession() {
     val manualUser = internalState.value.usernameInput.trim().takeIf { it.isNotEmpty() }
+    logger.log(
+      "NautaClient",
+      LogSeverity.INFO,
+      "Usuario solicitó cierre de sesión manual (usuario manual presente=${manualUser != null}).",
+    )
     viewModelScope.launch {
       coordinator.logoutSession(usernameOverride = manualUser)
     }
@@ -765,11 +801,19 @@ class NautaGuardianViewModel(
     val coord = s.coordinatorState
     val sb = StringBuilder()
     sb.appendLine("=== NAUTA GUARDIAN — INFORME FASE 2 (SANITIZADO) ===")
+    sb.appendLine("Versión app: ${BuildConfig.VERSION_NAME} (versionCode=${BuildConfig.VERSION_CODE})")
+    sb.appendLine("Repositorio updates: ${BuildConfig.GITHUB_REPOSITORY}")
+    sb.appendLine("Estado actualización: ${describeUpdateStatus(s.updateState.status)}")
     sb.appendLine("Estado coordinador: ${coord.connectionState.name} (automatización=${coord.automationStatus.name})")
     sb.appendLine("SSID objetivo: ${coord.settings.targetSsid}")
     sb.appendLine("SSID actual: ${s.networkSnapshot.ssidState}")
     sb.appendLine("Coincidencia SSID: ${s.networkSnapshot.ssidMatch}")
+    sb.appendLine("URL portal configurada: ${coord.settings.portalEntryUrl}")
+    sb.appendLine(
+      "Optimización de batería (Doze): ${if (s.isIgnoringBatteryOptimizations) "Sin restricciones (exenta)" else "Activa (puede limitar segundo plano)"}",
+    )
     sb.appendLine("Reconexión automática: ${coord.settings.autoReconnectEnabled} • Intervalo: ${coord.settings.checkIntervalSeconds}s")
+    sb.appendLine("Notificaciones habilitadas: ${coord.settings.notificationsEnabled} (permiso=${s.hasNotificationPermission})")
     sb.appendLine("Credenciales almacenadas: ${coord.credentialStatus.hasStoredCredentials} (${coord.credentialStatus.storageMechanism})")
     sb.appendLine(
       "Tiempo transcurrido: ${s.elapsedSecondsLive?.let { SessionTracker.formatDuration(it) } ?: "Sin sesión activa"}",
@@ -782,6 +826,16 @@ class NautaGuardianViewModel(
         }
       }",
     )
+    coord.lastLogoutResult?.let { logoutRes ->
+      val logoutText =
+        when (logoutRes) {
+          is NautaLogoutResult.LoggedOut -> "OK HTTP ${logoutRes.httpStatus} en ${logoutRes.endpointUsed} (${logoutRes.note})"
+          is NautaLogoutResult.Unavailable -> "No completado: ${logoutRes.reason}"
+          is NautaLogoutResult.TlsError -> "Error TLS: ${logoutRes.reason}"
+          is NautaLogoutResult.NetworkError -> "Error de red (${logoutRes.causeType}): ${logoutRes.message}"
+        }
+      sb.appendLine("Último cierre de sesión manual: $logoutText")
+    }
     sb.appendLine("Enlace local: ${s.networkSnapshot.localLinkSummary}")
     sb.appendLine("Validación sistema: ${s.networkSnapshot.isSystemValidated}")
     sb.appendLine(
@@ -805,12 +859,34 @@ class NautaGuardianViewModel(
         "Último snapshot válido (${snap.sourceLabel}): state=${snap.state.name}, tiempo=$snapTime, cookies=${snap.dataSession.observedCookieNames.joinToString()}, campos=${snap.dataSession.sanitizedFieldSummary()}",
       )
     }
-    sb.appendLine("--- Bitácora reciente ---")
-    s.logs.takeLast(35).forEach { entry ->
+    sb.appendLine("--- Bitácora reciente (hasta 80 eventos) ---")
+    s.logs.takeLast(80).forEach { entry ->
       sb.appendLine("[${entry.formattedTime}] [${entry.severity}] ${entry.tag}: ${entry.message}")
     }
     return sb.toString()
   }
+
+  private fun describeUpdateStatus(status: UpdateStatus): String =
+    when (status) {
+      UpdateStatus.Idle -> "Idle"
+      UpdateStatus.Checking -> "Checking"
+      is UpdateStatus.UpToDate ->
+        "UpToDate (instalada=${status.installedVersionName}/${status.installedVersionCode}, última=${status.latestVersionName ?: "n/a"})"
+      is UpdateStatus.UpdateAvailable ->
+        "UpdateAvailable (${status.info.versionName}/${status.info.versionCode})"
+      is UpdateStatus.Downloading ->
+        "Downloading (${status.info.versionName}, ${status.progress.bytesDownloaded}/${status.progress.totalBytes ?: "?"} bytes)"
+      is UpdateStatus.Verifying ->
+        "Verifying (${status.info.versionName})"
+      is UpdateStatus.PermissionRequired ->
+        "PermissionRequired (${status.info.versionName}, apk=${status.verifiedApkPath})"
+      is UpdateStatus.ReadyToInstall ->
+        "ReadyToInstall (${status.info.versionName}, apk=${status.verifiedApkPath})"
+      is UpdateStatus.InstallCancelled ->
+        "InstallCancelled (${status.info.versionName})"
+      is UpdateStatus.Error ->
+        "Error: ${status.message}"
+    }
 
   override fun onCleared() {
     super.onCleared()

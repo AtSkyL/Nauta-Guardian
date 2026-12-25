@@ -12,10 +12,21 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep line number information for readable crash/diagnostic stack traces.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Preserve Kotlin metadata and annotations used by coroutines / Ktor runtime.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+
+# Ktor / OkHttp optional JVM and logging backend classes not bundled on Android.
+-dontwarn io.ktor.**
+-dontwarn org.slf4j.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
+-dontwarn okhttp3.internal.platform.**
+-dontwarn org.jetbrains.annotations.**
+

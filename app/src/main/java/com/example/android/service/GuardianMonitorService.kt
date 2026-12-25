@@ -33,16 +33,24 @@ class GuardianMonitorService : Service() {
     val container = app.container
     val notification =
       container.notifier.buildOngoingMonitorNotification(container.coordinator.state.value)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    } else {
-      startForeground(
-        com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
-        notification,
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(
+          com.example.android.notifications.GuardianNotifier.MONITOR_NOTIFICATION_ID,
+          notification,
+        )
+      }
+    }.onFailure { err ->
+      container.logger.log(
+        "MonitorService",
+        LogSeverity.ERROR,
+        "Fallo al iniciar servicio en primer plano: ${err.javaClass.simpleName}: ${err.message}",
       )
     }
 
@@ -59,10 +67,18 @@ class GuardianMonitorService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val app = application as? NautaGuardianApplication
+    val logger = app?.container?.logger
     when (intent?.action) {
-      ACTION_PAUSE -> app?.container?.coordinator?.pauseAutomation()
-      ACTION_RESUME -> app?.container?.coordinator?.startAutomation()
+      ACTION_PAUSE -> {
+        logger?.log("MonitorService", LogSeverity.INFO, "Acción rápida desde notificación: Pausar.")
+        app?.container?.coordinator?.pauseAutomation()
+      }
+      ACTION_RESUME -> {
+        logger?.log("MonitorService", LogSeverity.INFO, "Acción rápida desde notificación: Reanudar.")
+        app?.container?.coordinator?.startAutomation()
+      }
       ACTION_STOP -> {
+        logger?.log("MonitorService", LogSeverity.INFO, "Acción rápida desde notificación: Detener.")
         app?.container?.coordinator?.stopAutomation()
         stopSelf()
       }
@@ -99,6 +115,12 @@ class GuardianMonitorService : Service() {
       return runCatching {
         val intent = Intent(context, GuardianMonitorService::class.java)
         ContextCompat.startForegroundService(context, intent)
+      }.onFailure { err ->
+        (context.applicationContext as? NautaGuardianApplication)?.container?.logger?.log(
+          "MonitorService",
+          LogSeverity.ERROR,
+          "No se pudo invocar startForegroundService: ${err.javaClass.simpleName}: ${err.message}",
+        )
       }.isSuccess
     }
 

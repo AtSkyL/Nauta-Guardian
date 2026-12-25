@@ -81,57 +81,85 @@ class UpdateManager(
       return
     }
 
+    logger.log(
+      TAG,
+      LogSeverity.INFO,
+      "Comprobando actualizaciones manualmente (instalada=v${config.installedVersionName}/${config.installedVersionCode}, repo=${config.repositorySlug}).",
+    )
     _state.update { it.copy(status = UpdateStatus.Checking) }
     checkJob =
       scope.launch {
-        when (val res = releaseRepository.fetchLatestRelease(config)) {
-          is ReleaseFetchResult.Success -> {
-            val remote = res.updateInfo
-            if (remote.versionCode > config.installedVersionCode) {
-              logger.log(
-                TAG,
-                LogSeverity.INFO,
-                "Nueva versión disponible: v${remote.versionName} (code=${remote.versionCode}).",
-              )
-              _state.update { it.copy(status = UpdateStatus.UpdateAvailable(remote)) }
-            } else {
-              logger.log(
-                TAG,
-                LogSeverity.INFO,
-                "La aplicación ya está actualizada (instalada=${config.installedVersionCode}, remota=${remote.versionCode}).",
-              )
+        try {
+          when (val res = releaseRepository.fetchLatestRelease(config)) {
+            is ReleaseFetchResult.Success -> {
+              val remote = res.updateInfo
+              if (remote.versionCode > config.installedVersionCode) {
+                logger.log(
+                  TAG,
+                  LogSeverity.INFO,
+                  "Nueva versión disponible: v${remote.versionName} (code=${remote.versionCode}).",
+                )
+                _state.update { it.copy(status = UpdateStatus.UpdateAvailable(remote)) }
+              } else {
+                logger.log(
+                  TAG,
+                  LogSeverity.INFO,
+                  "La aplicación ya está actualizada (instalada=${config.installedVersionCode}, remota=${remote.versionCode}).",
+                )
+                _state.update {
+                  it.copy(
+                    status =
+                      UpdateStatus.UpToDate(
+                        installedVersionName = config.installedVersionName,
+                        installedVersionCode = config.installedVersionCode,
+                        latestVersionName = remote.versionName,
+                      ),
+                  )
+                }
+              }
+            }
+            is ReleaseFetchResult.NoReleasePublished -> {
+              logger.log(TAG, LogSeverity.INFO, "Sin release publicada: ${res.message}")
               _state.update {
                 it.copy(
                   status =
                     UpdateStatus.UpToDate(
                       installedVersionName = config.installedVersionName,
                       installedVersionCode = config.installedVersionCode,
-                      latestVersionName = remote.versionName,
+                      latestVersionName = null,
                     ),
                 )
               }
             }
-          }
-          is ReleaseFetchResult.NoReleasePublished -> {
-            _state.update {
-              it.copy(
-                status =
-                  UpdateStatus.UpToDate(
-                    installedVersionName = config.installedVersionName,
-                    installedVersionCode = config.installedVersionCode,
-                    latestVersionName = null,
-                  ),
+            is ReleaseFetchResult.NetworkError -> {
+              logger.log(TAG, LogSeverity.ERROR, "Error de red comprobando actualización: ${res.message}")
+              _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
+            }
+            is ReleaseFetchResult.HttpError -> {
+              logger.log(
+                TAG,
+                LogSeverity.ERROR,
+                "Error HTTP comprobando actualización (status=${res.statusCode}): ${res.message}",
               )
+              _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
+            }
+            is ReleaseFetchResult.InvalidMetadata -> {
+              logger.log(TAG, LogSeverity.ERROR, "Metadatos inválidos en actualización: ${res.message}")
+              _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
             }
           }
-          is ReleaseFetchResult.NetworkError -> {
-            _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
-          }
-          is ReleaseFetchResult.HttpError -> {
-            _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
-          }
-          is ReleaseFetchResult.InvalidMetadata -> {
-            _state.update { it.copy(status = UpdateStatus.Error(message = res.message)) }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          val detail = "${e.javaClass.simpleName}${e.message?.let { ": $it" }.orEmpty()}"
+          logger.log(TAG, LogSeverity.ERROR, "Excepción inesperada comprobando actualización: $detail")
+          _state.update {
+            it.copy(
+              status =
+                UpdateStatus.Error(
+                  message = "Error inesperado al comprobar actualizaciones ($detail).",
+                ),
+            )
           }
         }
       }
@@ -156,6 +184,11 @@ class UpdateManager(
         else -> null
       } ?: return
 
+    logger.log(
+      TAG,
+      LogSeverity.INFO,
+      "Iniciando flujo de descarga y verificación para v${info.versionName} (code=${info.versionCode}).",
+    )
     _state.update {
       it.copy(
         status =
@@ -186,6 +219,11 @@ class UpdateManager(
               )
           ) {
             is ApkDownloadResult.Failed -> {
+              logger.log(
+                TAG,
+                LogSeverity.ERROR,
+                "Descarga de v${info.versionName} fallida: ${downloadResult.reason}",
+              )
               _state.update {
                 it.copy(
                   status = UpdateStatus.Error(message = downloadResult.reason, retryableInfo = info),
@@ -193,6 +231,11 @@ class UpdateManager(
               }
             }
             is ApkDownloadResult.Success -> {
+              logger.log(
+                TAG,
+                LogSeverity.INFO,
+                "Descarga completada; iniciando verificación SHA-256 y firma de ${downloadResult.apkFile.name}.",
+              )
               _state.update { it.copy(status = UpdateStatus.Verifying(info)) }
               when (
                 val verification =
@@ -203,6 +246,11 @@ class UpdateManager(
                   )
               ) {
                 is ApkVerificationResult.Failed -> {
+                  logger.log(
+                    TAG,
+                    LogSeverity.ERROR,
+                    "Verificación de v${info.versionName} rechazada: ${verification.reason}",
+                  )
                   _state.update {
                     it.copy(
                       status =
@@ -215,10 +263,21 @@ class UpdateManager(
                 }
                 is ApkVerificationResult.Verified -> {
                   val path = verification.apkFile.absolutePath
+                  val canInstall = apkInstaller.canRequestPackageInstalls()
                   val nextStatus =
-                    if (apkInstaller.canRequestPackageInstalls()) {
+                    if (canInstall) {
+                      logger.log(
+                        TAG,
+                        LogSeverity.SUCCESS,
+                        "Actualización v${info.versionName} lista para instalar.",
+                      )
                       UpdateStatus.ReadyToInstall(info, path)
                     } else {
+                      logger.log(
+                        TAG,
+                        LogSeverity.WARNING,
+                        "Actualización v${info.versionName} verificada; falta permiso 'Instalar apps desconocidas'.",
+                      )
                       UpdateStatus.PermissionRequired(info, path)
                     }
                   _state.update { it.copy(status = nextStatus) }
@@ -229,6 +288,18 @@ class UpdateManager(
         } catch (ce: CancellationException) {
           _state.update { it.copy(status = UpdateStatus.UpdateAvailable(info)) }
           throw ce
+        } catch (e: Exception) {
+          val detail = "${e.javaClass.simpleName}${e.message?.let { ": $it" }.orEmpty()}"
+          logger.log(TAG, LogSeverity.ERROR, "Excepción inesperada descargando/verificando APK: $detail")
+          _state.update {
+            it.copy(
+              status =
+                UpdateStatus.Error(
+                  message = "Error inesperado al descargar o verificar la actualización ($detail).",
+                  retryableInfo = info,
+                ),
+            )
+          }
         }
       }
   }
@@ -253,13 +324,11 @@ class UpdateManager(
 
     val apkFile = File(apkPath)
     if (!apkFile.exists()) {
+      val msg = "El archivo APK verificado ya no está disponible. Descárgalo nuevamente."
+      logger.log(TAG, LogSeverity.ERROR, msg)
       _state.update {
         it.copy(
-          status =
-            UpdateStatus.Error(
-              message = "El archivo APK verificado ya no está disponible. Descárgalo nuevamente.",
-              retryableInfo = info,
-            ),
+          status = UpdateStatus.Error(message = msg, retryableInfo = info),
         )
       }
       return
@@ -279,18 +348,21 @@ class UpdateManager(
 
     val installIntent = apkInstaller.createInstallIntent(apkFile)
     if (installIntent == null) {
+      val msg = "No se pudo preparar el instalador del sistema para el APK."
+      logger.log(TAG, LogSeverity.ERROR, msg)
       _state.update {
         it.copy(
-          status =
-            UpdateStatus.Error(
-              message = "No se pudo preparar el instalador del sistema para el APK.",
-              retryableInfo = info,
-            ),
+          status = UpdateStatus.Error(message = msg, retryableInfo = info),
         )
       }
       return
     }
 
+    logger.log(
+      TAG,
+      LogSeverity.INFO,
+      "Lanzando instalador oficial de Android para v${info.versionName} (${apkFile.name}).",
+    )
     _state.update { it.copy(status = UpdateStatus.ReadyToInstall(info, apkPath)) }
     onLaunchInstallIntent(installIntent)
   }
@@ -302,6 +374,13 @@ class UpdateManager(
     accessibilityChecker.createAccessibilitySettingsIntent()
 
   fun onUnknownSourcesSettingsReturned() {
+    val allowed = apkInstaller.canRequestPackageInstalls()
+    logger.log(
+      TAG,
+      if (allowed) LogSeverity.SUCCESS else LogSeverity.WARNING,
+      if (allowed) "Regreso de ajustes: permiso para instalar desde esta fuente concedido."
+      else "Regreso de ajustes: permiso para instalar desde esta fuente aún no concedido.",
+    )
     refreshLocalStatus()
   }
 
@@ -322,11 +401,13 @@ class UpdateManager(
   }
 
   fun onInstallLaunchFailed(reason: String) {
+    logger.log(TAG, LogSeverity.ERROR, "Fallo al abrir el instalador de paquetes: $reason")
     _state.update { current ->
       val retryInfo =
         when (val st = current.status) {
           is UpdateStatus.ReadyToInstall -> st.info
           is UpdateStatus.InstallCancelled -> st.info
+          is UpdateStatus.PermissionRequired -> st.info
           else -> null
         }
       current.copy(status = UpdateStatus.Error(message = reason, retryableInfo = retryInfo))
@@ -339,6 +420,7 @@ class UpdateManager(
         if (file.isFile) file.delete()
       }
     }
+    logger.log(TAG, LogSeverity.INFO, "Actualización descargada descartada y archivos temporales eliminados.")
     _state.update { it.copy(status = UpdateStatus.Idle) }
   }
 

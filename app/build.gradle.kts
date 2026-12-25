@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.nautaguardian.qxmvkt"
     minSdk = 24
     targetSdk = 36
-    versionCode = 10
-    versionName = "2.3.0"
+    versionCode = 12
+    versionName = "2.3.2"
 
     val githubRepository =
       System.getenv("GITHUB_REPOSITORY")
@@ -50,7 +50,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.

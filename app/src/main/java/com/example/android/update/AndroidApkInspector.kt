@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import com.example.core.logging.DiagnosticLogger
+import com.example.core.logging.LogSeverity
 import com.example.core.update.ApkArchiveMetadata
 import com.example.core.update.ApkInspector
 import java.io.File
@@ -11,6 +13,7 @@ import java.security.MessageDigest
 
 class AndroidApkInspector(
   private val context: Context,
+  private val logger: DiagnosticLogger? = null,
 ) : ApkInspector {
 
   override fun inspectInstalledApp(): ApkArchiveMetadata? {
@@ -24,12 +27,21 @@ class AndroidApkInspector(
           @Suppress("DEPRECATION")
           pm.getPackageInfo(context.packageName, flags)
         }
+      }.onFailure { err ->
+        logger?.log(
+          TAG,
+          LogSeverity.ERROR,
+          "No se pudo inspeccionar app instalada (${context.packageName}): ${err.javaClass.simpleName}: ${err.message}",
+        )
       }.getOrNull() ?: return null
-    return extractMetadata(pkgInfo)
+    return extractMetadata(pkgInfo, sourceLabel = "app instalada")
   }
 
   override fun inspectApkFile(apkFile: File): ApkArchiveMetadata? {
-    if (!apkFile.exists() || !apkFile.isFile) return null
+    if (!apkFile.exists() || !apkFile.isFile) {
+      logger?.log(TAG, LogSeverity.ERROR, "Archivo APK no encontrado para inspección: ${apkFile.name}")
+      return null
+    }
     val pm = context.packageManager
     val flags = signingFlags()
     val archiveInfo =
@@ -43,8 +55,22 @@ class AndroidApkInspector(
           @Suppress("DEPRECATION")
           pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
         }
-      }.getOrNull() ?: return null
-    return extractMetadata(archiveInfo)
+      }.onFailure { err ->
+        logger?.log(
+          TAG,
+          LogSeverity.ERROR,
+          "No se pudo leer el archivo APK (${apkFile.name}): ${err.javaClass.simpleName}: ${err.message}",
+        )
+      }.getOrNull()
+    if (archiveInfo == null) {
+      logger?.log(
+        TAG,
+        LogSeverity.ERROR,
+        "PackageManager.getPackageArchiveInfo devolvió null para ${apkFile.name} (size=${apkFile.length()} bytes).",
+      )
+      return null
+    }
+    return extractMetadata(archiveInfo, sourceLabel = apkFile.name)
   }
 
   private fun signingFlags(): Int =
@@ -55,8 +81,11 @@ class AndroidApkInspector(
       PackageManager.GET_SIGNATURES
     }
 
-  private fun extractMetadata(info: PackageInfo): ApkArchiveMetadata? {
-    val packageName = info.packageName?.takeIf { it.isNotBlank() } ?: return null
+  private fun extractMetadata(info: PackageInfo, sourceLabel: String): ApkArchiveMetadata? {
+    val packageName = info.packageName.takeIf { it.isNotBlank() } ?: run {
+      logger?.log(TAG, LogSeverity.ERROR, "Metadatos sin packageName válido en $sourceLabel.")
+      return null
+    }
     val versionCode =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         info.longVersionCode
@@ -90,6 +119,14 @@ class AndroidApkInspector(
       }
     }
 
+    if (certDigests.isEmpty()) {
+      logger?.log(
+        TAG,
+        LogSeverity.WARNING,
+        "No se obtuvieron firmas de certificado para $sourceLabel (package=$packageName, versionCode=$versionCode).",
+      )
+    }
+
     return ApkArchiveMetadata(
       packageName = packageName,
       versionCode = versionCode,
@@ -101,5 +138,9 @@ class AndroidApkInspector(
   private fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     return digest.joinToString("") { b -> "%02x".format(b) }
+  }
+
+  private companion object {
+    const val TAG = "ApkInspector"
   }
 }

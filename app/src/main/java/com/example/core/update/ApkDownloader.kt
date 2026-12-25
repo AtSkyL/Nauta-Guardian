@@ -66,16 +66,20 @@ class KtorApkDownloader(
   ): ApkDownloadResult =
     withContext(Dispatchers.IO) {
       if (!KtorGitHubReleaseRepository.isValidHttpsUrl(updateInfo.apkDownloadUrl)) {
-        return@withContext ApkDownloadResult.Failed("La URL de descarga del APK no es HTTPS válida.")
+        val msg = "La URL de descarga del APK no es HTTPS válida."
+        logger.log(TAG, LogSeverity.ERROR, msg)
+        return@withContext ApkDownloadResult.Failed(msg)
       }
       if (!KtorGitHubReleaseRepository.isSafeApkFileName(updateInfo.apkName)) {
-        return@withContext ApkDownloadResult.Failed("Nombre de APK inválido.")
+        val msg = "Nombre de APK inválido: '${updateInfo.apkName}'."
+        logger.log(TAG, LogSeverity.ERROR, msg)
+        return@withContext ApkDownloadResult.Failed(msg)
       }
 
       if (!destinationDir.exists() && !destinationDir.mkdirs()) {
-        return@withContext ApkDownloadResult.Failed(
-          "No se pudo preparar el directorio privado para la descarga.",
-        )
+        val msg = "No se pudo preparar el directorio privado para la descarga."
+        logger.log(TAG, LogSeverity.ERROR, msg)
+        return@withContext ApkDownloadResult.Failed(msg)
       }
 
       // Clean up stale update APKs or partial downloads before starting a new download.
@@ -86,13 +90,15 @@ class KtorApkDownloader(
       val partialFile = File(baseCanonical, "${updateInfo.apkName}.part").canonicalFile
       val boundaryPrefix = baseCanonical.path + File.separator
       if (!finalFile.path.startsWith(boundaryPrefix) || !partialFile.path.startsWith(boundaryPrefix)) {
-        return@withContext ApkDownloadResult.Failed("Ruta de descarga fuera del almacenamiento privado.")
+        val msg = "Ruta de descarga fuera del almacenamiento privado."
+        logger.log(TAG, LogSeverity.ERROR, msg)
+        return@withContext ApkDownloadResult.Failed(msg)
       }
 
       logger.log(
         TAG,
         LogSeverity.INFO,
-        "Iniciando descarga privada de ${updateInfo.apkName} (v${updateInfo.versionName})…",
+        "Iniciando descarga privada de ${updateInfo.apkName} (v${updateInfo.versionName}, esperado=${updateInfo.apkSizeBytes ?: -1} bytes)…",
       )
 
       try {
@@ -109,13 +115,18 @@ class KtorApkDownloader(
 
           val finalUrl = response.call.request.url.toString()
           if (!KtorGitHubReleaseRepository.isValidHttpsUrl(finalUrl)) {
-            return@execute ApkDownloadResult.Failed(
-              "La redirección de descarga no usó HTTPS seguro.",
-            )
+            val msg = "La redirección de descarga no usó HTTPS seguro."
+            logger.log(TAG, LogSeverity.ERROR, msg)
+            return@execute ApkDownloadResult.Failed(msg)
           }
 
           val contentLength = response.contentLength()?.takeIf { it > 0L }
           val expectedTotal = contentLength ?: updateInfo.apkSizeBytes?.takeIf { it > 0L }
+          logger.log(
+            TAG,
+            LogSeverity.INFO,
+            "Descarga HTTP 200 iniciada (contentLength=${contentLength ?: -1}, esperado=${updateInfo.apkSizeBytes ?: -1}).",
+          )
 
           val channel = response.bodyAsChannel()
           val buffer = ByteArray(DEFAULT_CHUNK_SIZE)
@@ -153,21 +164,24 @@ class KtorApkDownloader(
 
           if (totalRead <= 0L) {
             partialFile.delete()
-            return@execute ApkDownloadResult.Failed("El archivo descargado está vacío.")
+            val msg = "El archivo descargado está vacío."
+            logger.log(TAG, LogSeverity.ERROR, msg)
+            return@execute ApkDownloadResult.Failed(msg)
           }
 
           if (contentLength != null && totalRead != contentLength) {
             partialFile.delete()
-            return@execute ApkDownloadResult.Failed(
-              "Descarga incompleta ($totalRead de $contentLength bytes).",
-            )
+            val msg = "Descarga incompleta ($totalRead de $contentLength bytes)."
+            logger.log(TAG, LogSeverity.ERROR, msg)
+            return@execute ApkDownloadResult.Failed(msg)
           }
 
           if (updateInfo.apkSizeBytes != null && updateInfo.apkSizeBytes > 0L && totalRead != updateInfo.apkSizeBytes) {
             partialFile.delete()
-            return@execute ApkDownloadResult.Failed(
-              "El tamaño descargado ($totalRead bytes) no coincide con el esperado (${updateInfo.apkSizeBytes} bytes).",
-            )
+            val msg =
+              "El tamaño descargado ($totalRead bytes) no coincide con el esperado (${updateInfo.apkSizeBytes} bytes)."
+            logger.log(TAG, LogSeverity.ERROR, msg)
+            return@execute ApkDownloadResult.Failed(msg)
           }
 
           if (finalFile.exists()) {
@@ -175,7 +189,9 @@ class KtorApkDownloader(
           }
           if (!partialFile.renameTo(finalFile)) {
             partialFile.delete()
-            return@execute ApkDownloadResult.Failed("No se pudo finalizar el guardado del APK descargado.")
+            val msg = "No se pudo finalizar el guardado del APK descargado."
+            logger.log(TAG, LogSeverity.ERROR, msg)
+            return@execute ApkDownloadResult.Failed(msg)
           }
 
           onProgress(
@@ -193,25 +209,38 @@ class KtorApkDownloader(
         finalFile.delete()
         logger.log(TAG, LogSeverity.INFO, "Descarga cancelada por el usuario; archivo temporal eliminado.")
         throw ce
-      } catch (_: UnknownHostException) {
+      } catch (e: UnknownHostException) {
         partialFile.delete()
-        ApkDownloadResult.Failed("Se perdió la conexión a Internet durante la descarga.")
-      } catch (_: SocketTimeoutException) {
+        val detail = formatThrowable(e)
+        logger.log(TAG, LogSeverity.ERROR, "Sin conexión durante la descarga: $detail")
+        ApkDownloadResult.Failed("Se perdió la conexión a Internet durante la descarga ($detail).")
+      } catch (e: SocketTimeoutException) {
         partialFile.delete()
-        ApkDownloadResult.Failed("Tiempo de espera agotado durante la descarga del APK.")
-      } catch (_: SSLException) {
+        val detail = formatThrowable(e)
+        logger.log(TAG, LogSeverity.ERROR, "Timeout durante la descarga: $detail")
+        ApkDownloadResult.Failed("Tiempo de espera agotado durante la descarga del APK ($detail).")
+      } catch (e: SSLException) {
         partialFile.delete()
-        ApkDownloadResult.Failed("Error TLS al descargar el APK desde GitHub.")
+        val detail = formatThrowable(e)
+        logger.log(TAG, LogSeverity.ERROR, "Error TLS durante la descarga: $detail")
+        ApkDownloadResult.Failed("Error TLS al descargar el APK desde GitHub ($detail).")
       } catch (e: IOException) {
         partialFile.delete()
-        logger.log(TAG, LogSeverity.ERROR, "Error de E/S durante la descarga: ${e.javaClass.simpleName}")
-        ApkDownloadResult.Failed("Error de red o almacenamiento al descargar el APK.")
+        val detail = formatThrowable(e)
+        logger.log(TAG, LogSeverity.ERROR, "Error de E/S durante la descarga: $detail")
+        ApkDownloadResult.Failed("Error de red o almacenamiento al descargar el APK ($detail).")
       } catch (e: Exception) {
         partialFile.delete()
-        logger.log(TAG, LogSeverity.ERROR, "Error inesperado en descarga: ${e.javaClass.simpleName}")
-        ApkDownloadResult.Failed("No se pudo completar la descarga del APK.")
+        val detail = formatThrowable(e)
+        logger.log(TAG, LogSeverity.ERROR, "Error inesperado en descarga: $detail")
+        ApkDownloadResult.Failed("No se pudo completar la descarga del APK ($detail).")
       }
     }
+
+  private fun formatThrowable(t: Throwable): String {
+    val msg = t.message?.replace('\n', ' ')?.trim()?.take(140)
+    return if (msg.isNullOrBlank()) t.javaClass.simpleName else "${t.javaClass.simpleName}: $msg"
+  }
 
   private fun cleanupDirectory(dir: File) {
     dir.listFiles()?.forEach { file ->

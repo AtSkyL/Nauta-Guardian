@@ -487,10 +487,12 @@ class ConnectionCoordinator(
           }
           val intervalMs =
             GuardianSettings.clampInterval(_state.value.settings.checkIntervalSeconds) * 1_000L
+          val nowAfterCheck = monotonicClockMs()
           val waitMs =
-            _state.value.nextRetryAtMonotonicMs?.let { target ->
-              (target - monotonicClockMs()).coerceIn(2_000L, intervalMs)
-            } ?: intervalMs
+            _state.value.nextRetryAtMonotonicMs
+              ?.takeIf { it > nowAfterCheck }
+              ?.let { target -> (target - nowAfterCheck).coerceIn(2_000L, intervalMs) }
+              ?: intervalMs
           delay(waitMs)
         }
       }
@@ -669,6 +671,27 @@ class ConnectionCoordinator(
           }
         }
         ConnectivityAssessment.CONNECTION_DROPPED -> {
+          val canProbePortal =
+            allowAutoAuth &&
+              currentSettings.autoReconnectEnabled &&
+              !autoRetryHaltedForError &&
+              !retryPolicy.hasExceededMaxFailures(_state.value.consecutiveFailures)
+          if (canProbePortal) {
+            logger.log(
+              "Coordinator",
+              LogSeverity.INFO,
+              "Sin salida a Internet (${evaluation.summary}); intentando descubrir/inspeccionar el portal cautivo…",
+            )
+            handleCaptiveOrExpired(
+              wasConnected = wasConnected,
+              reason = evaluation.summary,
+              allowAutoAuth = true,
+              forceBypassCooldown = forceBypassCooldown,
+              probeConfig = probeConfig,
+              isFallbackFromNoInternet = true,
+            )
+            return
+          }
           markStepsSkippedAfter(
             AutomationStepId.PROBE_INTERNET,
             "Detenido: sin salida a Internet.",
@@ -790,11 +813,11 @@ class ConnectionCoordinator(
 
         val internetReport = executeConfiguredStepLocked(AutomationStepId.PROBE_INTERNET)
         if (internetReport.status == AutomationStepStatus.FAILED) {
-          markStepsSkippedAfter(
-            AutomationStepId.PROBE_INTERNET,
-            "Detenido: no hay respuesta de red para continuar.",
+          logger.log(
+            "PasoConfig",
+            LogSeverity.INFO,
+            "Paso 2 sin Internet (${internetReport.detail}); continuando a Paso 3 para intentar descubrir el portal.",
           )
-          return
         }
 
         if (internetReport.status == AutomationStepStatus.PASSED) {
@@ -1370,6 +1393,7 @@ class ConnectionCoordinator(
     allowAutoAuth: Boolean,
     forceBypassCooldown: Boolean,
     probeConfig: InternetCheckerConfig,
+    isFallbackFromNoInternet: Boolean = false,
   ) {
     val updatedSession =
       sessionTracker.markDisconnectedOrExpired(
@@ -1380,7 +1404,7 @@ class ConnectionCoordinator(
       if (wasConnected) GuardianConnectionState.SESSION_EXPIRED
       else GuardianConnectionState.CAPTIVE_PORTAL_DETECTED
 
-    if (wasConnected) {
+    if (wasConnected && !isFallbackFromNoInternet) {
       emitAlert(
         CoordinatorAlertType.SESSION_EXPIRED_OR_DROPPED,
         "Sesión NAUTA expirada",
@@ -1485,11 +1509,17 @@ class ConnectionCoordinator(
       setStepStatus(AutomationStepId.QUERY_SESSION, AutomationStepStatus.SKIPPED, "En espera de cooldown (${waitSec}s).")
       _state.update { current ->
         current.copy(
-          connectionState = GuardianConnectionState.RETRY_WAIT,
+          connectionState =
+            if (isFallbackFromNoInternet) GuardianConnectionState.CONNECTED_NO_INTERNET
+            else GuardianConnectionState.RETRY_WAIT,
           sessionSnapshot = updatedSession,
           nextRetryAtMonotonicMs = nextRetry,
           statusMessage =
-            "Esperando tiempo mínimo entre intentos (${waitSec}s).",
+            if (isFallbackFromNoInternet) {
+              "Wi-Fi sin Internet. Próxima comprobación del portal en ${waitSec}s."
+            } else {
+              "Esperando tiempo mínimo entre intentos (${waitSec}s)."
+            },
         )
       }
       return
@@ -1542,6 +1572,50 @@ class ConnectionCoordinator(
         return
       }
       is PortalInspectionResult.NetworkError -> {
+        if (isFallbackFromNoInternet) {
+          markStepsSkippedAfter(AutomationStepId.INSPECT_PORTAL, "Sin Internet ni portal accesible; reintento programado.")
+          val failures = _state.value.consecutiveFailures + 1
+          val canScheduleWait = !retryPolicy.hasExceededMaxFailures(failures)
+          val nextRetry =
+            if (canScheduleWait) {
+              monotonicClockMs() + retryPolicy.nextBackoffDelayMs(failures)
+            } else {
+              null
+            }
+          val noInternetSession =
+            sessionTracker.markDisconnectedOrExpired(
+              clearValidSnapshot = false,
+              reason = reason,
+            )
+          _state.update { current ->
+            current.copy(
+              connectionState = GuardianConnectionState.CONNECTED_NO_INTERNET,
+              sessionSnapshot = noInternetSession,
+              consecutiveFailures = failures,
+              nextRetryAtMonotonicMs = nextRetry,
+              recoverableErrorReason =
+                if (!canScheduleWait) {
+                  "Sin salida a Internet ni acceso al portal tras $failures comprobaciones fallidas."
+                } else {
+                  null
+                },
+              statusMessage =
+                if (nextRetry != null) {
+                  "Wi-Fi conectada sin Internet ni portal accesible. Próximo reintento en ${(nextRetry - monotonicClockMs()) / 1000}s."
+                } else {
+                  "Wi-Fi conectada sin salida a Internet ($reason)."
+                },
+            )
+          }
+          if (wasConnected) {
+            emitAlert(
+              CoordinatorAlertType.SESSION_EXPIRED_OR_DROPPED,
+              "Conectividad perdida",
+              "La red ${_state.value.settings.targetSsid} perdió acceso a Internet.",
+            )
+          }
+          return
+        }
         markStepsSkippedAfter(AutomationStepId.INSPECT_PORTAL, "Portal inaccesible; reintento programado.")
         scheduleBackoffRetry(
           reason = "Portal inaccesible (${inspection.causeType}): ${inspection.message}",

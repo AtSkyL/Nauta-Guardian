@@ -5,13 +5,17 @@ import com.example.core.logging.LogSeverity
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.get
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import java.io.IOException
+import java.net.ConnectException
 import java.net.DatagramSocket
+import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
@@ -19,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import okhttp3.ConnectionPool
 import okhttp3.Dns
@@ -273,6 +278,24 @@ class InternetChecker(
       }
 
     val dnsNote = dnsLabel?.let { " [DNS $it]" } ?: ""
+    val resultLabel =
+      when (aggregated) {
+        is InternetCheckResult.InternetAvailable -> "InternetAvailable"
+        is InternetCheckResult.CaptivePortalDetected -> "CaptivePortalDetected"
+        is InternetCheckResult.NoInternet -> "NoInternet"
+        is InternetCheckResult.Inconclusive -> "Inconclusive"
+      }
+    val detailNote =
+      when (aggregated) {
+        is InternetCheckResult.InternetAvailable ->
+          " (${aggregated.confirmedEndpointCount}/${results.size} sondas 204)"
+        is InternetCheckResult.CaptivePortalDetected ->
+          " (${results.size} sondas • ${aggregated.evidence})"
+        is InternetCheckResult.NoInternet ->
+          " (${results.size} sondas • ${aggregated.reason})"
+        is InternetCheckResult.Inconclusive ->
+          " (${results.size} sondas • ${aggregated.reason})"
+      }
     logger.log(
       tag = "InternetChecker",
       severity =
@@ -282,7 +305,7 @@ class InternetChecker(
           is InternetCheckResult.NoInternet -> LogSeverity.ERROR
           is InternetCheckResult.Inconclusive -> LogSeverity.WARNING
         },
-      message = "Resultado conectividad$dnsNote: ${aggregated::class.simpleName} (${results.size} sondas).",
+      message = "Resultado conectividad$dnsNote: $resultLabel$detailNote.",
     )
     return aggregated
   }
@@ -363,6 +386,15 @@ class InternetChecker(
         detail = e.message?.takeIf { it.isNotBlank() } ?: "DNS no resuelto para ${endpoint.id}",
         resolvedAddresses = resolvedIps(),
       )
+    } catch (e: HttpRequestTimeoutException) {
+      ProbeResult(
+        endpoint = endpoint,
+        category = ProbeCategory.NETWORK_FAILURE,
+        httpStatus = null,
+        latencyMs = (clock() - started).coerceAtLeast(0L),
+        detail = "Timeout de petición tras ${config.requestTimeoutMs}ms",
+        resolvedAddresses = resolvedIps(),
+      )
     } catch (e: SocketTimeoutException) {
       ProbeResult(
         endpoint = endpoint,
@@ -372,13 +404,15 @@ class InternetChecker(
         detail = "Timeout tras ${config.requestTimeoutMs}ms",
         resolvedAddresses = resolvedIps(),
       )
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: IOException) {
       ProbeResult(
         endpoint = endpoint,
         category = ProbeCategory.NETWORK_FAILURE,
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
-        detail = "Error E/S: ${e.javaClass.simpleName}",
+        detail = describeNetworkError("Error E/S", e),
         resolvedAddresses = resolvedIps(),
       )
     } catch (e: Exception) {
@@ -387,10 +421,34 @@ class InternetChecker(
         category = ProbeCategory.NETWORK_FAILURE,
         httpStatus = null,
         latencyMs = (clock() - started).coerceAtLeast(0L),
-        detail = "Fallo de conexión: ${e.javaClass.simpleName}",
+        detail = describeNetworkError("Fallo de conexión", e),
         resolvedAddresses = resolvedIps(),
       )
     }
+  }
+
+  private fun describeNetworkError(prefix: String, error: Throwable): String {
+    val label =
+      when (error) {
+        is ConnectException -> "ConnectException"
+        is NoRouteToHostException -> "NoRouteToHostException"
+        is UnknownHostException -> "UnknownHostException"
+        is SocketTimeoutException -> "SocketTimeoutException"
+        is HttpRequestTimeoutException -> "HttpRequestTimeoutException"
+        is SocketException -> "SocketException"
+        else -> {
+          val rawName = error.javaClass.simpleName.orEmpty()
+          // Avoid leaking tiny R8-obfuscated class tokens without context
+          if (rawName.length <= 3) "IO" else rawName
+        }
+      }
+    val msg =
+      error.message
+        ?.replace(Regex("\\s+"), " ")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.take(100)
+    return if (msg != null) "$prefix: $label ($msg)" else "$prefix: $label"
   }
 
   private suspend fun classifyResponse(

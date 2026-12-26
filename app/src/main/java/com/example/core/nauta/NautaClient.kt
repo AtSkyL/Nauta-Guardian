@@ -1104,7 +1104,10 @@ class NautaClient(
       val status = response.status.value
       val body = runCatching { response.bodyAsText() }.getOrDefault("")
       val parsed = HtmlPortalParser.parse(body, cleanEndpoint)
-      if (status in 200..399 && !parsed.looksLikeQueryError) {
+      val indicatesLogoutFailure =
+        Regex("""logoutcallback\s*\(\s*['"]failure['"]\s*\)""", RegexOption.IGNORE_CASE)
+          .containsMatchIn(body)
+      if (status in 200..399 && !parsed.looksLikeQueryError && !indicatesLogoutFailure) {
         lastDataSession = null
         lastVerifiedDataSession = null
         lastInspectedPlan = null
@@ -1119,7 +1122,14 @@ class NautaClient(
           note = note,
         )
       } else {
-        val msg = "El portal no confirmó el cierre de sesión (HTTP $status${if (parsed.looksLikeQueryError) ", errorop" else ""})."
+        val reasonDetail =
+          when {
+            indicatesLogoutFailure -> "logoutcallback('FAILURE')"
+            parsed.looksLikeQueryError -> "errorop"
+            else -> null
+          }
+        val msg =
+          "El portal no confirmó el cierre de sesión (HTTP $status${if (reasonDetail != null) ", $reasonDetail" else ""})."
         logger.log("NautaClient", LogSeverity.WARNING, msg)
         NautaLogoutResult.Unavailable(msg)
       }

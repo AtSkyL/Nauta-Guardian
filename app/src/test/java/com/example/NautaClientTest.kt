@@ -10,6 +10,7 @@ import com.example.core.nauta.FieldOrigin
 import com.example.core.nauta.NautaAuthResult
 import com.example.core.nauta.NautaClient
 import com.example.core.nauta.NautaClientConfig
+import com.example.core.nauta.NautaLogoutResult
 import com.example.core.nauta.NautaSessionState
 import com.example.core.nauta.PortalDiscoveryMode
 import com.example.core.nauta.PortalInspectionResult
@@ -927,6 +928,46 @@ class NautaClientTest {
       assertEquals(
         "uuid_cert_keep",
         tlsErr.preservedDataSession?.capturedFields?.get("ATTRIBUTE_UUID")?.value,
+      )
+    }
+
+  @Test
+  fun `logout returning HTTP 200 with logoutcallback FAILURE yields Unavailable and preserves session`() =
+    runTest {
+      val logger = InMemoryDiagnosticLogger()
+      val engine =
+        MockEngine { request ->
+          val url = request.url.toString()
+          when {
+            url == "https://secure.etecsa.net:8443" -> respond(sampleLoginHtml, HttpStatusCode.OK)
+            url.contains("/auth/submit") ->
+              respond(
+                content =
+                  """
+                  <html><body>
+                    <script>window.open("/web/online.do?ATTRIBUTE_UUID=uuid_keep_on_fail");</script>
+                  </body></html>
+                  """.trimIndent(),
+                status = HttpStatusCode.OK,
+              )
+            url.contains("/LogoutServlet") ->
+              respond("logoutcallback('FAILURE');", HttpStatusCode.OK)
+            url.contains("generate_204") ->
+              respond("", HttpStatusCode.NoContent)
+            else -> respond("", HttpStatusCode.NotFound)
+          }
+        }
+
+      val client = NautaClient(engine, InternetChecker(engine, logger), logger)
+      client.inspectPortal()
+      client.authenticate("user@nauta.com.cu", "Pass123", internetCheckConfig = probeConfig)
+
+      val logoutRes = client.logout("user@nauta.com.cu")
+      assertTrue(logoutRes is NautaLogoutResult.Unavailable)
+      assertTrue((logoutRes as NautaLogoutResult.Unavailable).reason.contains("FAILURE"))
+      assertEquals(
+        "uuid_keep_on_fail",
+        client.currentDataSession()?.capturedFields?.get("ATTRIBUTE_UUID")?.value,
       )
     }
 }

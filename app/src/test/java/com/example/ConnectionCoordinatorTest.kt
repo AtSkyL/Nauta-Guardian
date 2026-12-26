@@ -341,15 +341,99 @@ class ConnectionCoordinatorTest {
     coordinator.evaluateOnce(allowAutoAuth = true)
     assertEquals(GuardianConnectionState.CONNECTED, coordinator.state.value.connectionState)
 
-    // 2nd consecutive failure -> CONNECTED_NO_INTERNET + backoff scheduled
+    // 2nd consecutive failure with unreachable portal -> CONNECTED_NO_INTERNET + backoff scheduled
+    gateway.inspectResult = PortalInspectionResult.NetworkError("ConnectException", "Sin ruta al portal")
     monoNow += 10_000L
     coordinator.evaluateOnce(allowAutoAuth = true)
+    assertEquals(1, gateway.inspectCallCount)
     assertEquals(
       GuardianConnectionState.CONNECTED_NO_INTERNET,
       coordinator.state.value.connectionState,
     )
     assertNotNull(coordinator.state.value.nextRetryAtMonotonicMs)
   }
+
+  @Test
+  fun `falls back to portal inspection and auto-auth when probes return NoInternet and portal responds`() =
+    runTest {
+      var monoNow = 50_000L
+      val logger = InMemoryDiagnosticLogger()
+      val wifi = FakeWifiMonitor(matchingWifiSnapshot())
+      val gateway = FakePortalGateway()
+      val checker = ConnectivityChecker({ noInternetResult() }, logger, consecutiveFailuresToDeclareDrop = 2)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+        )
+      coordinator.startObserving()
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+
+      // First failure triggers CONNECTION_DROPPED (not previously connected) and falls back to portal
+      monoNow += 25_000L
+      coordinator.evaluateOnce(allowAutoAuth = true)
+      assertEquals(1, gateway.inspectCallCount)
+      assertEquals(1, gateway.authCallCount)
+      assertEquals(GuardianConnectionState.CONNECTED, coordinator.state.value.connectionState)
+      assertEquals(
+        AutomationStepStatus.PASSED,
+        coordinator.state.value.stepReports[AutomationStepId.INSPECT_PORTAL]?.status,
+      )
+      assertEquals(
+        AutomationStepStatus.PASSED,
+        coordinator.state.value.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status,
+      )
+    }
+
+  @Test
+  fun `runAllConfiguredSteps proceeds to portal inspection when Step 2 returns NoInternet`() =
+    runTest {
+      var monoNow = 50_000L
+      val logger = InMemoryDiagnosticLogger()
+      val wifi = FakeWifiMonitor(matchingWifiSnapshot())
+      val gateway = FakePortalGateway()
+      val checker = ConnectivityChecker({ noInternetResult() }, logger, consecutiveFailuresToDeclareDrop = 1)
+      val coordinator =
+        ConnectionCoordinator(
+          wifiMonitor = wifi,
+          connectivityChecker = checker,
+          portalGateway = gateway,
+          settingsStore = FakeSettingsStore(),
+          credentialStore = FakeCredentialStore(),
+          sessionTracker = SessionTracker({ monoNow }, { 1000L }),
+          logger = logger,
+          scope = backgroundScope,
+          monotonicClockMs = { monoNow },
+        )
+      coordinator.startObserving()
+      testScheduler.runCurrent()
+      advanceUntilIdle()
+
+      coordinator.runAllConfiguredSteps()
+      assertEquals(1, gateway.inspectCallCount)
+      assertEquals(1, gateway.authCallCount)
+      assertEquals(
+        AutomationStepStatus.FAILED,
+        coordinator.state.value.stepReports[AutomationStepId.PROBE_INTERNET]?.status,
+      )
+      assertEquals(
+        AutomationStepStatus.PASSED,
+        coordinator.state.value.stepReports[AutomationStepId.INSPECT_PORTAL]?.status,
+      )
+      assertEquals(
+        AutomationStepStatus.PASSED,
+        coordinator.state.value.stepReports[AutomationStepId.AUTHENTICATE_CONFIGURED]?.status,
+      )
+      assertEquals(GuardianConnectionState.CONNECTED, coordinator.state.value.connectionState)
+    }
 
   @Test
   fun `authenticates on captive portal, prevents duplicate concurrent auth, and tracks elapsed time`() =
